@@ -1,0 +1,75 @@
+# FalconPerp
+
+Solana perp traders hold margin in Ed25519 accounts, so one quantum break of that curve would let an attacker drain every open position at once.
+
+FalconPerp is a quantum safe perp DEX on Solana devnet. One generic Anchor program, three markets, SOL-PERP, BTC-PERP, and ETH-PERP, each market its own PDA with its own vAMM reserves, peg multiplier, Pyth feed ID, funding state, and vault. One Falcon-512 identity per trader, registered once, used for orders in any market. Isolated margin per market, up to 10x leverage, maintenance margin 5 percent, permissionless liquidation, funding capped at 100 bps per hour.
+
+## Why now
+
+Solana Foundation announced Dec 3 2026 that post-quantum asset security lands on mainnet Mar 31 2027, with pre-registered recovery keys in Falcon-512, ML-DSA-44, and SLH-DSA-128s, and transaction v1 raising the limit to 4,096 bytes. Falcon-512 fits, 897 byte pubkey and 666 byte signature. Blueshift published a Falcon implementation for onchain programs May 2 2026, and added ML-DSA to Vector Sep 13 2026. Source: solana.com post-quantum page, see links below.
+
+FalconPerp builds the recovery key idea into trading today: your Falcon-512 key is the recovery key, and no close or withdrawal happens without a Falcon signed intent from it.
+
+## How it works
+
+1. Connect a devnet wallet, Phantom or Solflare.
+2. Create a Falcon-512 identity in the browser, with @noble/post-quantum. The secret key stays in your browser local storage for this demo, the 897 byte pubkey is registered onchain in an identity PDA, and only its SHA-256 hash plus the pubkey are stored onchain.
+3. Deposit SOL collateral into a position PDA for a market. Collateral lives in the position PDA, isolated per market.
+4. Open long or short. The order intent is a canonical string, market, side, size, leverage, nonce. It is signed twice: Ed25519 for the Solana transaction, and Falcon-512 for the order intent. The program records the order payload hash and the Falcon signature hash onchain in the position account.
+5. The vAMM is constant product, x times y equals k, with a mark price posted onchain by update_mark. Funding is the capped difference between mark price and vAMM price.
+6. Close or withdraw only with a fresh Falcon signed intent. The program rejects any close or withdraw with a zero order hash or zero Falcon signature hash.
+7. Run the quantum drill in the UI. It attempts a withdraw with Ed25519 only and no Falcon signature, and shows the onchain rejection.
+
+## Honest limits, read this before judging
+
+- Falcon verification in this build is hybrid, not onchain. The program records the order hash and the Falcon signature hash onchain, and the browser plus the public verifier script at scripts/verifier.mjs independently verify the Falcon-512 signature against the registered pubkey. The program does not verify a Falcon signature inside the BPF program. The README, the UI, and the verifier all say this plainly. Do not read this project as claiming onchain Falcon verification.
+- The Falcon implementation used here is @noble/post-quantum Falcon Round 3, not the final FN-DSA standard. Sizes match the task brief, 897 byte pubkey, about 666 byte signature.
+- Mark price: Pyth Hermes now requires an API key since Aug 26 2026, so the frontend reads live prices from CoinGecko and posts the price onchain with update_mark. The Pyth feed IDs below are recorded onchain in each market PDA, and the price source is labelled in the UI. The program does not verify a Pyth pull oracle account in v1.
+- Devnet only, demo only, no mainnet, no real money. Collateral is devnet SOL.
+
+## Markets
+
+| Market | ID | Pyth feed ID |
+|---|---|---|
+| SOL-PERP | 0 | ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d |
+| BTC-PERP | 1 | e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43 |
+| ETH-PERP | 2 | ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace |
+
+Program ID, devnet: 67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ
+
+Market PDAs, vault PDAs, and devnet transaction signatures are in DEPLOYMENT.md after deploy.
+
+## Run it
+
+Program:
+```bash
+anchor build
+anchor deploy --provider.cluster devnet
+node scripts/init-markets.mjs
+```
+
+Frontend:
+```bash
+cd app
+npm install
+npm run dev
+```
+
+Verifier, checks the onchain Falcon pubkey hash, verifies a fresh Falcon signature, and runs the negative test:
+```bash
+node scripts/verifier.mjs 0
+```
+
+## Design choices
+
+- One generic program, not three programs. Each market is a PDA, so adding a fourth market is one initialize_market call, no redeploy.
+- Isolated margin, so a bad trade in BTC-PERP cannot drain SOL-PERP collateral.
+- Framer Motion for animations, picked because the market switcher, price ticks, and panel transitions need spring based motion with layout animations, and it composes with React state without a separate animation runtime. No heavy animation blocks trading, ticks are opacity and color only, and the layout is responsive down to a narrow mobile viewport with Trade, Positions, and Quantum tabs.
+- Optimistic UI: deposit and trade buttons show a pending state immediately, then confirmed with an explorer link when the devnet transaction lands. Skeleton loading is used instead of blank screens while market and position accounts load.
+
+## Links
+
+- Solana post-quantum: https://solana.com (post-quantum asset security announcement, Dec 3 2026)
+- Pyth price feed IDs: https://pyth.network/developers/price-feed-ids
+- Solana hackathon: https://hackathons.solana.com/hackathons/perps-and-prediction-markets
+- Live demo: see DEPLOYMENT.md

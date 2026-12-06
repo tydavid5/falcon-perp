@@ -1,0 +1,1156 @@
+{
+  "address": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ",
+  "metadata": {
+    "name": "falcon_perp",
+    "version": "0.1.0",
+    "spec": "0.1.0"
+  },
+  "instructions": [
+    {
+      "name": "initializeMarket",
+      "discriminator": [
+        239,
+        201,
+        50,
+        210,
+        168,
+        194,
+        7,
+        158
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "vault",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "payer",
+          "isMut": true,
+          "isSigner": true
+        },
+        {
+          "name": "systemProgram",
+          "isMut": false,
+          "isSigner": false
+        }
+      ],
+      "args": [
+        {
+          "name": "marketId",
+          "type": "u8"
+        },
+        {
+          "name": "symbol",
+          "type": "string"
+        },
+        {
+          "name": "pythFeedId",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "initPrice",
+          "type": "i64"
+        }
+      ]
+    },
+    {
+      "name": "registerFalcon",
+      "discriminator": [
+        232,
+        72,
+        253,
+        150,
+        124,
+        246,
+        85,
+        159
+      ],
+      "accounts": [
+        {
+          "name": "identity",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  105,
+                  100,
+                  101,
+                  110,
+                  116,
+                  105,
+                  116,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "type": "publicKey",
+                "path": "owner"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "owner",
+          "isMut": true,
+          "isSigner": true
+        },
+        {
+          "name": "systemProgram",
+          "isMut": false,
+          "isSigner": false
+        }
+      ],
+      "args": [
+        {
+          "name": "falconPubkey",
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "deposit",
+      "discriminator": [
+        242,
+        35,
+        198,
+        137,
+        82,
+        225,
+        242,
+        182
+      ],
+      "accounts": [
+        {
+          "name": "position",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  112,
+                  111,
+                  115,
+                  105,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              },
+              {
+                "kind": "account",
+                "type": "publicKey",
+                "path": "owner"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "owner",
+          "isMut": true,
+          "isSigner": true
+        },
+        {
+          "name": "systemProgram",
+          "isMut": false,
+          "isSigner": false
+        }
+      ],
+      "args": [
+        {
+          "name": "marketId",
+          "type": "u8"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "openPosition",
+      "discriminator": [
+        48,
+        10,
+        100,
+        106,
+        48,
+        102,
+        162,
+        84
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "solMarket",
+          "isMut": false,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  0
+                ]
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "position",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  112,
+                  111,
+                  115,
+                  105,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              },
+              {
+                "kind": "account",
+                "type": "publicKey",
+                "path": "owner"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "identity",
+          "isMut": false,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  105,
+                  100,
+                  101,
+                  110,
+                  116,
+                  105,
+                  116,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "type": "publicKey",
+                "path": "owner"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "owner",
+          "isMut": false,
+          "isSigner": true
+        }
+      ],
+      "args": [
+        {
+          "name": "marketId",
+          "type": "u8"
+        },
+        {
+          "name": "isLong",
+          "type": "bool"
+        },
+        {
+          "name": "size",
+          "type": "i64"
+        },
+        {
+          "name": "leverage",
+          "type": "u8"
+        },
+        {
+          "name": "orderHash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "falconSigHash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "closePosition",
+      "discriminator": [
+        135,
+        62,
+        145,
+        166,
+        191,
+        56,
+        9,
+        250
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "solMarket",
+          "isMut": false,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  0
+                ]
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "position",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  112,
+                  111,
+                  115,
+                  105,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              },
+              {
+                "kind": "account",
+                "type": "publicKey",
+                "path": "owner"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "identity",
+          "isMut": false,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  105,
+                  100,
+                  101,
+                  110,
+                  116,
+                  105,
+                  116,
+                  121
+                ]
+              },
+              {
+                "kind": "account",
+                "type": "publicKey",
+                "path": "owner"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "owner",
+          "isMut": false,
+          "isSigner": true
+        }
+      ],
+      "args": [
+        {
+          "name": "marketId",
+          "type": "u8"
+        },
+        {
+          "name": "orderHash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "falconSigHash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "updateMark",
+      "discriminator": [
+        223,
+        30,
+        36,
+        105,
+        239,
+        240,
+        165,
+        10
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "updater",
+          "isMut": false,
+          "isSigner": true
+        }
+      ],
+      "args": [
+        {
+          "name": "marketId",
+          "type": "u8"
+        },
+        {
+          "name": "price",
+          "type": "i64"
+        }
+      ]
+    },
+    {
+      "name": "liquidate",
+      "discriminator": [
+        223,
+        179,
+        226,
+        125,
+        48,
+        46,
+        39,
+        74
+      ],
+      "accounts": [
+        {
+          "name": "market",
+          "isMut": false,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "solMarket",
+          "isMut": false,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  109,
+                  97,
+                  114,
+                  107,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  0
+                ]
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "position",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  112,
+                  111,
+                  115,
+                  105,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              },
+              {
+                "kind": "account",
+                "type": "publicKey",
+                "path": "position.owner"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "vault",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "liquidator",
+          "isMut": true,
+          "isSigner": true
+        },
+        {
+          "name": "systemProgram",
+          "isMut": false,
+          "isSigner": false
+        }
+      ],
+      "args": [
+        {
+          "name": "marketId",
+          "type": "u8"
+        }
+      ]
+    },
+    {
+      "name": "withdraw",
+      "discriminator": [
+        183,
+        18,
+        70,
+        156,
+        148,
+        109,
+        161,
+        34
+      ],
+      "accounts": [
+        {
+          "name": "position",
+          "isMut": true,
+          "isSigner": false,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "type": "bytes",
+                "value": [
+                  112,
+                  111,
+                  115,
+                  105,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "arg",
+                "type": "u8",
+                "path": "marketId"
+              },
+              {
+                "kind": "account",
+                "type": "publicKey",
+                "path": "owner"
+              }
+            ],
+            "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+          }
+        },
+        {
+          "name": "owner",
+          "isMut": true,
+          "isSigner": true
+        },
+        {
+          "name": "systemProgram",
+          "isMut": false,
+          "isSigner": false
+        }
+      ],
+      "args": [
+        {
+          "name": "marketId",
+          "type": "u8"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "orderHash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "falconSigHash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "accounts": [
+    {
+      "name": "Market",
+      "discriminator": [
+        219,
+        190,
+        213,
+        55,
+        0,
+        227,
+        198,
+        154
+      ]
+    },
+    {
+      "name": "Identity",
+      "discriminator": [
+        58,
+        132,
+        5,
+        12,
+        176,
+        164,
+        85,
+        112
+      ]
+    },
+    {
+      "name": "Position",
+      "discriminator": [
+        170,
+        188,
+        143,
+        228,
+        122,
+        64,
+        247,
+        208
+      ]
+    },
+    {
+      "name": "Vault",
+      "discriminator": [
+        211,
+        8,
+        232,
+        43,
+        2,
+        152,
+        117,
+        119
+      ]
+    }
+  ],
+  "types": [
+    {
+      "name": "Market",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "marketId",
+            "type": "u8"
+          },
+          {
+            "name": "symbol",
+            "type": {
+              "array": [
+                "u8",
+                8
+              ]
+            }
+          },
+          {
+            "name": "pythFeedId",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "pegMultiplier",
+            "type": "u64"
+          },
+          {
+            "name": "baseReserve",
+            "type": "u128"
+          },
+          {
+            "name": "quoteReserve",
+            "type": "u128"
+          },
+          {
+            "name": "markPrice",
+            "type": "i64"
+          },
+          {
+            "name": "markTs",
+            "type": "i64"
+          },
+          {
+            "name": "fundingRateBps",
+            "type": "i64"
+          },
+          {
+            "name": "cumulativeFunding",
+            "type": "i64"
+          },
+          {
+            "name": "totalLong",
+            "type": "i64"
+          },
+          {
+            "name": "totalShort",
+            "type": "i64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Identity",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "publicKey"
+          },
+          {
+            "name": "falconPubkeyHash",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "falconPubkey",
+            "type": {
+              "array": [
+                "u8",
+                897
+              ]
+            }
+          },
+          {
+            "name": "createdAt",
+            "type": "i64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Position",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "publicKey"
+          },
+          {
+            "name": "marketId",
+            "type": "u8"
+          },
+          {
+            "name": "collateral",
+            "type": "u64"
+          },
+          {
+            "name": "size",
+            "type": "i64"
+          },
+          {
+            "name": "entryPrice",
+            "type": "i64"
+          },
+          {
+            "name": "lastOrderHash",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "lastFalconSigHash",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "openedAt",
+            "type": "i64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Vault",
+      "type": {
+        "kind": "struct",
+        "fields": []
+      }
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "BadMarketId",
+      "msg": "Bad market id, use 0 for SOL, 1 for BTC, 2 for ETH"
+    },
+    {
+      "code": 6001,
+      "name": "BadPrice",
+      "msg": "Bad price"
+    },
+    {
+      "code": 6002,
+      "name": "BadSymbol",
+      "msg": "Bad symbol"
+    },
+    {
+      "code": 6003,
+      "name": "BadFalconPubkey",
+      "msg": "Bad Falcon pubkey, expected 897 bytes"
+    },
+    {
+      "code": 6004,
+      "name": "BadAmount",
+      "msg": "Bad amount"
+    },
+    {
+      "code": 6005,
+      "name": "BadLeverage",
+      "msg": "Bad leverage, use 1 to 10"
+    },
+    {
+      "code": 6006,
+      "name": "MissingFalconIntent",
+      "msg": "Missing Falcon intent, order hash and Falcon signature hash are required"
+    },
+    {
+      "code": 6007,
+      "name": "PositionAlreadyOpen",
+      "msg": "Position already open for this market"
+    },
+    {
+      "code": 6008,
+      "name": "NoOpenPosition",
+      "msg": "No open position for this market"
+    },
+    {
+      "code": 6009,
+      "name": "InsufficientMargin",
+      "msg": "Insufficient margin for this size and leverage"
+    },
+    {
+      "code": 6010,
+      "name": "NotLiquidatable",
+      "msg": "Position is not liquidatable, margin is above maintenance"
+    },
+    {
+      "code": 6011,
+      "name": "MathOverflow",
+      "msg": "Math overflow"
+    }
+  ]
+}
