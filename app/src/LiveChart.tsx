@@ -17,45 +17,28 @@ export const TIMEFRAMES: { id: Timeframe; label: string; seconds: number }[] = [
 
 export type HistPoint = { t: number; p: number; v: number };
 export type HistoryStatus = "loading" | "live" | "unavailable";
+export type CandleBar = CandlestickData<UTCTimestamp> & { volume: number };
 
-type Bar = CandlestickData<UTCTimestamp> & { volume: number };
-
-function bucketCandles(pts: HistPoint[], tfSec: number): Bar[] {
-  const buckets = new Map<number, HistPoint[]>();
-  for (const pt of pts) {
-    const b = Math.floor(pt.t / 1000 / tfSec) * tfSec;
-    const arr = buckets.get(b) || [];
-    arr.push(pt);
-    buckets.set(b, arr);
-  }
-  const out: Bar[] = [];
-  for (const [time, arr] of [...buckets.entries()].sort((a, b) => a[0] - b[0])) {
-    if (arr.length === 0) continue;
-    const prices = arr.map((x) => x.p);
-    out.push({
-      time: time as UTCTimestamp,
-      open: arr[0].p,
-      high: Math.max(...prices),
-      low: Math.min(...prices),
-      close: arr[arr.length - 1].p,
-      volume: arr[arr.length - 1].v,
-    });
-  }
-  return out;
+function fmtCompact(v: number) {
+  if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
+  if (v >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
+  return `$${v.toFixed(2)}`;
 }
 
-export function LiveChart({ symbol, decimals, livePrice, timeframe, historyPts, status, onRetry }: {
+export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status, onRetry, volume24h, chartSource }: {
   symbol: string; decimals: number; livePrice: number; timeframe: Timeframe;
-  historyPts: HistPoint[]; status: HistoryStatus; onRetry: () => void;
+  bars: CandleBar[]; status: HistoryStatus; onRetry: () => void;
+  volume24h: number | null; chartSource: string;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeRef = useRef<ISeriesApi<"Histogram"> | null>(null);
-  const barsRef = useRef<Bar[]>([]);
+  const barsRef = useRef<CandleBar[]>([]);
   const tfSec = TIMEFRAMES.find((t) => t.id === timeframe)?.seconds ?? 3600;
-  const sessionOnly = timeframe === "1m" || timeframe === "5m";
   const [legend, setLegend] = useState<{ o: number; h: number; l: number; c: number } | null>(null);
+  const [barCount, setBarCount] = useState(0);
   const [magnet, setMagnet] = useState(false);
   const [tool, setTool] = useState<"crosshair" | "trend" | "measure">("crosshair");
 
@@ -70,6 +53,8 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, historyPts, 
       crosshair: { mode: magnet ? CrosshairMode.Magnet : CrosshairMode.Normal },
       rightPriceScale: { borderColor: "#1c2330" },
       timeScale: { borderColor: "#1c2330", timeVisible: true, secondsVisible: false },
+      handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+      handleScale: { mouseWheel: false, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true },
     });
     const candles = chart.addSeries(CandlestickSeries, {
       upColor: "#00c896", downColor: "#f6465d", wickUpColor: "#00c896", wickDownColor: "#f6465d", borderVisible: false,
@@ -93,28 +78,20 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, historyPts, 
 
   useEffect(() => {
     if (!candleRef.current || !volumeRef.current || status !== "live") return;
-    let bars: Bar[];
-    if (sessionOnly) {
-      const cutoff = (Math.floor(Date.now() / 1000 / tfSec) - 60) * tfSec;
-      bars = barsRef.current.filter((b) => (b.time as number) >= cutoff);
-      if (bars.length === 0 && historyPts.length > 0) {
-        const last = historyPts[historyPts.length - 1];
-        const t = Math.floor(Date.now() / 1000 / tfSec) * tfSec as UTCTimestamp;
-        bars = [{ time: t, open: last.p, high: last.p, low: last.p, close: last.p, volume: 0 }];
-      }
-    } else {
-      bars = bucketCandles(historyPts, tfSec);
-    }
     barsRef.current = bars;
+    setBarCount(bars.length);
     candleRef.current.setData(bars);
     volumeRef.current.setData(bars.map((b) => ({
       time: b.time,
       value: b.volume,
       color: b.close >= b.open ? "rgba(0, 200, 150, 0.4)" : "rgba(246, 70, 93, 0.4)",
     } as HistogramData<UTCTimestamp>)));
-    if (bars.length > 0) candleRef.current.priceScale().applyOptions({ autoScale: true });
+    if (bars.length > 0) {
+      candleRef.current.priceScale().applyOptions({ autoScale: true });
+      chartRef.current?.timeScale().setVisibleRange({ from: bars[0].time, to: bars[bars.length - 1].time });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyPts, timeframe, symbol, status]);
+  }, [bars, status]);
 
   useEffect(() => {
     const series = candleRef.current;
@@ -125,17 +102,17 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, historyPts, 
     const nowBucket = Math.floor(Date.now() / 1000 / tfSec) * tfSec as UTCTimestamp;
     const last = bars[bars.length - 1];
     if (nowBucket > last.time) {
-      const next: Bar = { time: nowBucket, open: last.close, high: Math.max(last.close, livePrice), low: Math.min(last.close, livePrice), close: livePrice, volume: sessionOnly ? 1 : 0 };
+      const next: CandleBar = { time: nowBucket, open: last.close, high: Math.max(last.close, livePrice), low: Math.min(last.close, livePrice), close: livePrice, volume: 0 };
       bars.push(next);
       series.update(next);
       vol.update({ time: nowBucket, value: next.volume, color: next.close >= next.open ? "rgba(0, 200, 150, 0.4)" : "rgba(246, 70, 93, 0.4)" });
     } else {
-      const updated: Bar = {
+      const updated: CandleBar = {
         ...last,
         high: Math.max(last.high, livePrice),
         low: Math.min(last.low, livePrice),
         close: livePrice,
-        volume: sessionOnly ? last.volume + 1 : last.volume,
+        volume: last.volume,
       };
       bars[bars.length - 1] = updated;
       series.update(updated);
@@ -143,6 +120,15 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, historyPts, 
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [livePrice]);
+
+  const resetView = () => {
+    const chart = chartRef.current;
+    const bars = barsRef.current;
+    if (!chart || bars.length === 0) return;
+    chart.timeScale().setVisibleRange({ from: bars[0].time, to: bars[bars.length - 1].time });
+    candleRef.current?.priceScale().applyOptions({ autoScale: true });
+    volumeRef.current?.priceScale().applyOptions({ autoScale: true });
+  };
 
   const zoom = (factor: number) => {
     const chart = chartRef.current;
@@ -159,16 +145,16 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, historyPts, 
   if (status === "loading") {
     return (
       <div className="flex h-[340px] flex-col items-center justify-center gap-2 rounded-md border border-[#1c2330] bg-[#0d1117]">
-        <span className="text-sm text-zinc-400">Loading {timeframe} candles for {symbol}, CoinGecko</span>
+        <span className="text-sm text-zinc-400">Loading {timeframe} candles for {symbol}, Binance klines first, CoinGecko fallback</span>
         <span className="text-xs text-zinc-600">Live price above is current while the chart loads.</span>
       </div>
     );
   }
-  if (status === "unavailable" || historyPts.length < 2) {
+  if (status === "unavailable" || bars.length < 2) {
     return (
       <div className="flex h-[340px] flex-col items-center justify-center gap-2 rounded-md border border-[#1c2330] bg-[#0d1117] text-center">
         <span className="text-sm text-zinc-300">{timeframe} chart unavailable right now.</span>
-        <span className="text-xs text-zinc-500">The live price above is current. The chart returns on the next refresh.</span>
+        <span className="text-xs text-zinc-500">Binance, Kraken, and CoinGecko all failed to return candles. The live price above is current. The chart returns on the next refresh.</span>
         <button onClick={onRetry} className="rounded-md bg-[#AB9FF2]/20 px-3 py-1 text-xs font-semibold text-[#AB9FF2]">Retry chart</button>
       </div>
     );
@@ -177,7 +163,7 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, historyPts, 
   const toolBtn = (id: "crosshair" | "trend" | "measure", label: string, icon: React.ReactNode, disabled?: boolean) => (
     <button key={id} title={disabled ? `${label}, not wired yet` : label} disabled={disabled}
       onClick={() => { if (!disabled) setTool(id); }}
-      className={`flex h-8 w-8 items-center justify-center rounded-md ${tool === id && !disabled ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"} ${disabled ? "cursor-not-allowed opacity-40" : ""}`}>
+      className={`flex h-8 w-8 items-center justify-center rounded-md transition-colors ${tool === id && !disabled ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"} ${disabled ? "cursor-not-allowed opacity-40" : ""}`}>
       {icon}
     </button>
   );
@@ -186,12 +172,12 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, historyPts, 
     <div className="flex gap-1">
       <div className="flex shrink-0 flex-col items-center gap-1 border-r border-[#1c2330] pr-1 pt-1" aria-label="Drawing tools">
         {toolBtn("crosshair", magnet ? "Crosshair, magnet on, click to turn off" : "Crosshair, click to turn magnet on", <Crosshair className="h-4 w-4" />)}
-        <button title="Crosshair magnet" onClick={() => setMagnet((m) => !m)} className={`flex h-8 w-8 items-center justify-center rounded-md text-[10px] font-bold ${magnet ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5"}`}>MAG</button>
+        <button title="Crosshair magnet" onClick={() => setMagnet((m) => !m)} className={`flex h-8 w-8 items-center justify-center rounded-md text-[10px] font-bold transition-colors ${magnet ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5"}`}>MAG</button>
         {toolBtn("trend", "Trend line", <TrendingUp className="h-4 w-4" />, true)}
         {toolBtn("measure", "Measure", <Ruler className="h-4 w-4" />, true)}
-        <button title="Zoom in" onClick={() => zoom(0.8)} className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 hover:bg-white/5 hover:text-zinc-300"><ZoomIn className="h-4 w-4" /></button>
-        <button title="Zoom out" onClick={() => zoom(1.25)} className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 hover:bg-white/5 hover:text-zinc-300"><ZoomOut className="h-4 w-4" /></button>
-        <button title="Reset view" onClick={() => chartRef.current?.timeScale().scrollToRealTime()} className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 hover:bg-white/5 hover:text-zinc-300"><RotateCcw className="h-4 w-4" /></button>
+        <button title="Zoom in" onClick={() => zoom(0.8)} className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300"><ZoomIn className="h-4 w-4" /></button>
+        <button title="Zoom out" onClick={() => zoom(1.25)} className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300"><ZoomOut className="h-4 w-4" /></button>
+        <button title="Reset view" onClick={resetView} className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300"><RotateCcw className="h-4 w-4" /></button>
         <span className="mt-1 text-center text-[9px] leading-tight text-zinc-600">Trend and<br />Measure<br />not wired<br />yet</span>
       </div>
       <div className="min-w-0 flex-1">
@@ -199,18 +185,16 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, historyPts, 
           {legend ? (
             <span>O <span className="text-zinc-200">{fmt(legend.o)}</span> H <span className="text-zinc-200">{fmt(legend.h)}</span> L <span className="text-zinc-200">{fmt(legend.l)}</span> C <span className={legend.c >= legend.o ? "text-[#00c896]" : "text-[#f6465d]"}>{fmt(legend.c)}</span> <span className={legend.c >= legend.o ? "text-[#00c896]" : "text-[#f6465d]"}>{legend.c >= legend.o ? "+" : ""}{((legend.c - legend.o) / legend.o * 100).toFixed(2)}%</span></span>
           ) : (
-            <span className="text-zinc-600">Hover the chart for OHLC, drag to pan, scroll to zoom</span>
+            <span className="text-zinc-600">Hover the chart for OHLC, drag to pan, zoom with the buttons or pinch, page scroll works as normal</span>
           )}
           <span className="ml-auto text-zinc-600">{symbol} {timeframe}</span>
         </div>
         <div ref={containerRef} className="h-[320px] w-full" />
-        <div className="flex justify-between px-1 pt-1 text-[11px] text-zinc-600">
+        <div className="flex flex-wrap justify-between gap-x-4 gap-y-0.5 px-1 pt-1 text-[11px] text-zinc-600">
           <span>
-            {sessionOnly
-              ? `${timeframe} candles are built live in this session from price ticks. CoinGecko history comes in 5 minute steps, so there are no historical ${timeframe} candles.`
-              : `${timeframe} candles built from CoinGecko 24h history, 5 minute steps, aggregated to ${timeframe}. Volume is approximate.`}
+            Candles from {chartSource}, {barCount} bars. Mark price from CoinGecko. Live ticks update the current candle in place.
           </span>
-          <span>Volume below, live candle updates on every price tick</span>
+          <span>24h volume approx {volume24h !== null ? fmtCompact(volume24h) : "loading"}, same value as the header above. Spot exchange volume is approximate for perps.</span>
         </div>
       </div>
     </div>

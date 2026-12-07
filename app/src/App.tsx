@@ -7,7 +7,8 @@ import { AnchorProvider, BN, Program } from "@coral-xyz/anchor";
 import { AnimatePresence, motion } from "framer-motion";
 import { Activity, ArrowDownRight, ArrowUpRight, Wallet, Zap, BookOpen, History, ListOrdered } from "lucide-react";
 import { FalconMark } from "./FalconMark";
-import { LiveChart, TIMEFRAMES, type Timeframe, type HistPoint } from "./LiveChart";
+import { LiveChart, TIMEFRAMES, type Timeframe, type HistPoint, type CandleBar } from "./LiveChart";
+import type { UTCTimestamp } from "lightweight-charts";
 import "@solana/wallet-adapter-react-ui/styles.css";
 import {
   MARKETS, PROGRAM_ID, DEVNET_RPC, createFalconIdentity, loadFalconIdentity,
@@ -46,36 +47,52 @@ function usePrices() {
   const [change24h, setChange24h] = useState<Record<string, number | null>>({ SOL: null, BTC: null, ETH: null });
   const [history, setHistory] = useState<Record<string, number[]>>({ SOL: [], BTC: [], ETH: [] });
   const [historyPts, setHistoryPts] = useState<Record<string, HistPoint[]>>({ SOL: [], BTC: [], ETH: [] });
+  const [historyPts7, setHistoryPts7] = useState<Record<string, HistPoint[]>>({ SOL: [], BTC: [], ETH: [] });
+  const [historyPts30, setHistoryPts30] = useState<Record<string, HistPoint[]>>({ SOL: [], BTC: [], ETH: [] });
   const [volume24h, setVolume24h] = useState<Record<string, number | null>>({ SOL: null, BTC: null, ETH: null });
   const [historyStatus, setHistoryStatus] = useState<Record<string, HistoryStatus>>({ SOL: "loading", BTC: "loading", ETH: "loading" });
   const [source, setSource] = useState("CoinGecko, Pyth Hermes needs an API key since Aug 2026");
   const aliveRef = useRef(true);
+  const fetchDays = useCallback(async (coinId: string, days: number): Promise<HistPoint[]> => {
+    const res = await fetch(`https://api.coingecko.com/api/v3/coins/${coinId}/market_chart?vs_currency=usd&days=${days}`);
+    if (!res.ok) throw new Error(`CoinGecko ${res.status}`);
+    const data = await res.json();
+    const pts: [number, number][] = data.prices || [];
+    if (pts.length < 2) throw new Error("CoinGecko returned too few points");
+    const vols: [number, number][] = data.total_volumes || [];
+    return pts.map(([t, p], i) => ({ t, p, v: vols[i] ? vols[i][1] : 0 }));
+  }, []);
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const fetchHistory = useCallback(async () => {
     const ids: Record<string, string> = { SOL: "solana", BTC: "bitcoin", ETH: "ethereum" };
     for (const base of Object.keys(ids)) {
       try {
-        const res = await fetch(`https://api.coingecko.com/api/v3/coins/${ids[base]}/market_chart?vs_currency=usd&days=1`);
-        if (!res.ok) throw new Error(`CoinGecko ${res.status}`);
-        const data = await res.json();
-        const pts: [number, number][] = data.prices || [];
-        if (pts.length < 2) throw new Error("CoinGecko returned too few points");
-        const step = Math.max(1, Math.floor(pts.length / 96));
-        const sampledIdx = pts.map((_, i) => i).filter((i) => i % step === 0);
-        const sampled = sampledIdx.map((i) => pts[i][1]);
-        const vols: [number, number][] = data.total_volumes || [];
-        const sampledPts: HistPoint[] = sampledIdx.map((i) => ({ t: pts[i][0], p: pts[i][1], v: vols[i] ? vols[i][1] : 0 }));
-        const volSum = vols.length > 0 ? vols.reduce((s, v) => s + v[1], 0) / Math.max(1, vols.length) : null;
+        const pts1 = await fetchDays(ids[base], 1);
         if (!aliveRef.current) return;
-        setHistory((h) => ({ ...h, [base]: sampled }));
-        setHistoryPts((h) => ({ ...h, [base]: sampledPts }));
-        if (volSum !== null) setVolume24h((v) => ({ ...v, [base]: volSum }));
+        const step = Math.max(1, Math.floor(pts1.length / 96));
+        setHistory((h) => ({ ...h, [base]: pts1.filter((_, i) => i % step === 0).map((p) => p.p) }));
+        setHistoryPts((h) => ({ ...h, [base]: pts1 }));
+        const vol24 = pts1.length > 0 ? pts1[pts1.length - 1].v : 0;
+        if (vol24 > 0) setVolume24h((v) => ({ ...v, [base]: vol24 }));
         setHistoryStatus((s) => ({ ...s, [base]: "live" }));
+        await sleep(300);
+        try {
+          const pts7 = await fetchDays(ids[base], 7);
+          if (!aliveRef.current) return;
+          setHistoryPts7((h) => ({ ...h, [base]: pts7 }));
+        } catch { /* keep the 1 day history as the fallback for 1h and 4h */ }
+        await sleep(300);
+        try {
+          const pts30 = await fetchDays(ids[base], 30);
+          if (!aliveRef.current) return;
+          setHistoryPts30((h) => ({ ...h, [base]: pts30 }));
+        } catch { /* keep the 1 day history as the fallback for 1d */ }
       } catch {
         if (!aliveRef.current) return;
         setHistoryStatus((s) => ({ ...s, [base]: "unavailable" }));
       }
     }
-  }, []);
+  }, [fetchDays]);
   useEffect(() => {
     aliveRef.current = true;
     fetchHistory();
@@ -93,25 +110,6 @@ function usePrices() {
           BTC: typeof data.bitcoin.usd_24h_change === "number" ? data.bitcoin.usd_24h_change : null,
           ETH: typeof data.ethereum.usd_24h_change === "number" ? data.ethereum.usd_24h_change : null,
         });
-        setHistory((h) => {
-          const out: Record<string, number[]> = {};
-          for (const k of Object.keys(next) as ("SOL" | "BTC" | "ETH")[]) {
-            const prev = h[k] || [];
-            const last = prev[prev.length - 1];
-            out[k] = last === next[k] ? prev : [...prev, next[k]].slice(-96);
-          }
-          return out;
-        });
-        setHistoryPts((h) => {
-          const out: Record<string, HistPoint[]> = {};
-          for (const k of Object.keys(next) as ("SOL" | "BTC" | "ETH")[]) {
-            const prev = h[k] || [];
-            const last = prev[prev.length - 1];
-            const lastV = last ? last.v : 0;
-            out[k] = last && last.p === next[k] ? prev : [...prev, { t: Date.now(), p: next[k], v: lastV }].slice(-96);
-          }
-          return out;
-        });
         setSource("CoinGecko live, Pyth feed IDs recorded onchain");
       } catch { /* keep last prices */ }
     };
@@ -119,7 +117,102 @@ function usePrices() {
     const t = setInterval(fetchPrices, 30000);
     return () => { alive = false; aliveRef.current = false; clearInterval(t); };
   }, [fetchHistory]);
-  return { prices, change24h, history, historyPts, volume24h, historyStatus, source, retryHistory: fetchHistory };
+  return { prices, change24h, history, historyPts, historyPts7, historyPts30, volume24h, historyStatus, source, retryHistory: fetchHistory };
+}
+
+type RawBar = { t: number; o: number; h: number; l: number; c: number; v: number };
+const BINANCE_SYMBOL: Record<string, string> = { SOL: "SOLUSDT", BTC: "BTCUSDT", ETH: "ETHUSDT" };
+const KRAKEN_PAIR: Record<string, string> = { SOL: "SOLUSD", BTC: "XBTUSD", ETH: "ETHUSD" };
+const KRAKEN_INTERVAL: Record<Timeframe, number> = { "1m": 1, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440 };
+
+async function fetchJson(url: string) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function binanceKlines(base: string, tf: Timeframe, host: string): Promise<{ bars: RawBar[]; source: string }> {
+  const data = await fetchJson(`https://${host}/api/v3/klines?symbol=${BINANCE_SYMBOL[base]}&interval=${tf}&limit=200`);
+  if (!Array.isArray(data) || data.length < 10) throw new Error("Binance returned too few klines");
+  return {
+    bars: data.map((k: string[]) => ({ t: Number(k[0]), o: parseFloat(k[1]), h: parseFloat(k[2]), l: parseFloat(k[3]), c: parseFloat(k[4]), v: parseFloat(k[5]) })),
+    source: host === "api.binance.com" ? "Binance spot" : "Binance US spot",
+  };
+}
+
+async function krakenKlines(base: string, tf: Timeframe): Promise<{ bars: RawBar[]; source: string }> {
+  const data = await fetchJson(`https://api.kraken.com/0/public/OHLC?pair=${KRAKEN_PAIR[base]}&interval=${KRAKEN_INTERVAL[tf]}`);
+  if (!data || !Array.isArray(data.error) || data.error.length > 0 || !data.result) throw new Error("Kraken returned an error");
+  const key = Object.keys(data.result).find((k) => k !== "last");
+  const rows: unknown[][] = key ? data.result[key] : [];
+  if (!Array.isArray(rows) || rows.length < 10) throw new Error("Kraken returned too few candles");
+  return {
+    bars: rows.slice(-200).map((r) => ({ t: Number(r[0]) * 1000, o: parseFloat(r[1] as string), h: parseFloat(r[2] as string), l: parseFloat(r[3] as string), c: parseFloat(r[4] as string), v: parseFloat(r[6] as string) })),
+    source: "Kraken spot",
+  };
+}
+
+function pointsToBars(pts: HistPoint[], tfSec: number): RawBar[] {
+  const buckets = new Map<number, HistPoint[]>();
+  for (const pt of pts) {
+    const b = Math.floor(pt.t / 1000 / tfSec) * tfSec;
+    const arr = buckets.get(b) || [];
+    arr.push(pt);
+    buckets.set(b, arr);
+  }
+  const out: RawBar[] = [];
+  for (const [time, arr] of [...buckets.entries()].sort((a, b) => a[0] - b[0])) {
+    if (arr.length === 0) continue;
+    const prices = arr.map((x) => x.p);
+    out.push({ t: time * 1000, o: arr[0].p, h: Math.max(...prices), l: Math.min(...prices), c: arr[arr.length - 1].p, v: arr[arr.length - 1].v });
+  }
+  return out;
+}
+
+function useChartBars(base: string, timeframe: Timeframe, fallbackPts: HistPoint[], retryKey: number) {
+  const [bars, setBars] = useState<RawBar[]>([]);
+  const [source, setSource] = useState("Binance spot");
+  const [status, setStatus] = useState<HistoryStatus>("loading");
+  const tfSec = TIMEFRAMES.find((t) => t.id === timeframe)?.seconds ?? 3600;
+  const loadedOnce = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    loadedOnce.current = false;
+    if (bars.length === 0) setStatus("loading");
+    const load = async () => {
+      const tries: Array<() => Promise<{ bars: RawBar[]; source: string }>> = [
+        () => binanceKlines(base, timeframe, "api.binance.com"),
+        () => binanceKlines(base, timeframe, "api.binance.us"),
+        () => krakenKlines(base, timeframe),
+      ];
+      for (const fn of tries) {
+        try {
+          const r = await fn();
+          if (!alive) return;
+          setBars(r.bars);
+          setSource(r.source);
+          setStatus("live");
+          loadedOnce.current = true;
+          return;
+        } catch { /* try the next source */ }
+      }
+      const fb = pointsToBars(fallbackPts, tfSec);
+      if (!alive) return;
+      if (fb.length >= 2) {
+        setBars(fb);
+        setSource("CoinGecko history");
+        setStatus("live");
+        loadedOnce.current = true;
+      } else if (!loadedOnce.current) {
+        setStatus("unavailable");
+      }
+    };
+    load();
+    const t = setInterval(load, 60000);
+    return () => { alive = false; clearInterval(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [base, timeframe, fallbackPts, tfSec, retryKey]);
+  return { bars, source, status };
 }
 
 function PriceTick({ price, decimals, big }: { price: number; decimals: number; big?: boolean }) {
@@ -157,7 +250,7 @@ function fmtCompact(v: number) {
 function Terminal() {
   const { connection } = useConnection();
   const wallet = useWallet();
-  const { prices, change24h, history, historyPts, volume24h, historyStatus, source, retryHistory } = usePrices();
+  const { prices, change24h, history, historyPts, historyPts7, historyPts30, volume24h, source, retryHistory } = usePrices();
   const [marketId, setMarketId] = useState(0);
   const market = MARKETS[marketId];
   const price = prices[market.base];
@@ -183,6 +276,7 @@ function Terminal() {
   const [bottomTab, setBottomTab] = useState<"positions" | "orders" | "history" | "quantum">("positions");
   const [notice, setNotice] = useState<string | null>(null);
   const [timeframe, setTimeframe] = useState<Timeframe>("1h");
+  const [chartRetry, setChartRetry] = useState(0);
   const [reduceOnly, setReduceOnly] = useState(false);
   const [tpInput, setTpInput] = useState("");
   const [slInput, setSlInput] = useState("");
@@ -393,6 +487,24 @@ function Terminal() {
   const secsToFunding = 3600 - Math.floor((nowMs / 1000) % 3600);
   const fundingCountdown = `${String(Math.floor(secsToFunding / 60)).padStart(2, "0")}:${String(secsToFunding % 60).padStart(2, "0")}`;
 
+  const chartPts = useMemo(() => {
+    const day1 = historyPts[market.base] || [];
+    if (timeframe === "1h" || timeframe === "4h") {
+      const pts7 = historyPts7[market.base] || [];
+      return pts7.length > 10 ? pts7 : day1;
+    }
+    if (timeframe === "1d") {
+      const pts30 = historyPts30[market.base] || [];
+      return pts30.length > 10 ? pts30 : day1;
+    }
+    return day1;
+  }, [timeframe, market.base, historyPts, historyPts7, historyPts30]);
+  const chartData = useChartBars(market.base, timeframe, chartPts, chartRetry);
+  const chartBars: CandleBar[] = useMemo(
+    () => chartData.bars.map((b) => ({ time: Math.floor(b.t / 1000) as UTCTimestamp, open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v })),
+    [chartData.bars]
+  );
+  const retryChart = useCallback(() => { setChartRetry((n) => n + 1); retryHistory(); }, [retryHistory]);
   const onPctSize = (pct: number) => {
     setPctSize(pct);
     if (availMarginUsd <= 0) return;
@@ -432,7 +544,7 @@ function Terminal() {
 
   const tabBtn = (t: typeof bottomTab, label: string, icon: React.ReactNode) => (
     <button key={t} onClick={() => setBottomTab(t)}
-      className={`flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-semibold ${bottomTab === t ? "border-[#AB9FF2] text-white" : "border-transparent text-zinc-500 hover:text-zinc-300"}`}>
+      className={`flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-semibold transition-colors hover:bg-white/5 ${bottomTab === t ? "border-[#AB9FF2] text-white" : "border-transparent text-zinc-500 hover:text-zinc-300"}`}>
       {icon}{label}
     </button>
   );
@@ -442,8 +554,11 @@ function Terminal() {
       <header className="sticky top-0 z-40 border-b border-[#1c2330] bg-[#0a0e14]/95 backdrop-blur">
         <div className="flex items-center gap-2 px-3 py-2">
           <div className="flex shrink-0 items-center gap-2">
-            <span className="flex h-7 w-7 items-center justify-center rounded-md bg-[#AB9FF2] text-black"><FalconMark className="h-5 w-5" /></span>
-            <span className="text-base font-bold tracking-tight">FalconPerp</span>
+            <img src="/falcon-mark.png" alt="FalconPerp logo, a white falcon head" className="h-8 w-8 shrink-0" draggable={false} />
+            <span className="leading-none">
+              <span className="block text-[15px] font-black tracking-wide text-white">FALCON</span>
+              <span className="block text-[10px] font-bold tracking-[0.42em] text-[#5C26FA]">PERPS</span>
+            </span>
             <span className="hidden rounded border border-amber-400/40 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 sm:inline">DEVNET, DEMO ONLY, NO REAL MONEY</span>
           </div>
           <nav className="flex min-w-0 flex-1 items-stretch gap-1 overflow-x-auto">
@@ -488,34 +603,58 @@ function Terminal() {
           <section className="min-w-0 border-b border-[#1c2330] lg:border-b-0 lg:border-r">
             <AnimatePresence mode="wait">
               <motion.div key={marketId} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
-                <div className="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-[#1c2330] px-3 py-2">
-                  <div className="flex items-baseline gap-2">
-                    <span className="text-sm font-bold">{market.symbol}</span>
-                    <span className="text-[11px] text-zinc-500">Perp, isolated, up to 10x</span>
+                <div className="flex flex-wrap items-stretch gap-x-4 gap-y-2 border-b border-[#1c2330] px-3 py-2">
+                  <div className="flex flex-col justify-center">
+                    <span className="text-sm font-bold leading-tight">{market.symbol}</span>
+                    <span className="text-[10px] leading-tight text-zinc-500">Perp, isolated, up to 10x</span>
                   </div>
-                  <PriceTick price={price} decimals={market.decimals} big />
-                  <span className="text-xs text-zinc-500">Index <span className="font-mono text-zinc-300">{fmtUsd(price, market.decimals)}</span> <span className="text-zinc-600">CoinGecko</span></span>
-                  <span className={`font-mono text-sm font-semibold ${changePct === null ? "text-zinc-400" : changePct >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>
-                    {changePct === null ? "24h n/a" : `${changePct >= 0 ? "+" : ""}${changePct.toFixed(2)}%`}
-                  </span>
-                  <span className="text-xs text-zinc-500">24h high <span className="font-mono text-zinc-300">{histHigh !== null ? fmtUsd(histHigh, market.decimals) : "loading"}</span></span>
-                  <span className="text-xs text-zinc-500">24h low <span className="font-mono text-zinc-300">{histLow !== null ? fmtUsd(histLow, market.decimals) : "loading"}</span></span>
-                  <span className="text-xs text-zinc-500">24h volume <span className="font-mono text-zinc-300">{vol24 !== null ? fmtCompact(vol24) : "loading"}</span></span>
-                  <span className="text-xs text-zinc-500">Funding <span className={`font-mono ${funding >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>{funding} bps/h, cap 100</span> <span className="font-mono text-zinc-400">next in {fundingCountdown}</span></span>
-                  <span className="text-xs text-zinc-500">Open interest <span className="font-mono text-zinc-300">{marketState ? fmtCompact(oiNotional) : "not initialized"}</span></span>
+                  <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
+                    <span className="text-[10px] leading-tight text-zinc-500">Mark price</span>
+                    <PriceTick price={price} decimals={market.decimals} big />
+                  </div>
+                  <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
+                    <span className="text-[10px] leading-tight text-zinc-500">Index, CoinGecko</span>
+                    <span className="font-mono text-xs text-zinc-300">{fmtUsd(price, market.decimals)}</span>
+                  </div>
+                  <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
+                    <span className="text-[10px] leading-tight text-zinc-500">24h change</span>
+                    <span className={`font-mono text-xs font-semibold ${changePct === null ? "text-zinc-400" : changePct >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>
+                      {changePct === null ? "n/a" : `${changePct >= 0 ? "+" : ""}${changePct.toFixed(2)}%`}
+                    </span>
+                  </div>
+                  <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
+                    <span className="text-[10px] leading-tight text-zinc-500">24h high</span>
+                    <span className="font-mono text-xs text-zinc-300">{histHigh !== null ? fmtUsd(histHigh, market.decimals) : "loading"}</span>
+                  </div>
+                  <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
+                    <span className="text-[10px] leading-tight text-zinc-500">24h low</span>
+                    <span className="font-mono text-xs text-zinc-300">{histLow !== null ? fmtUsd(histLow, market.decimals) : "loading"}</span>
+                  </div>
+                  <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
+                    <span className="text-[10px] leading-tight text-zinc-500">24h volume</span>
+                    <span className="font-mono text-xs text-zinc-300">{vol24 !== null ? fmtCompact(vol24) : "loading"}</span>
+                  </div>
+                  <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
+                    <span className="text-[10px] leading-tight text-zinc-500">Funding, next in {fundingCountdown}</span>
+                    <span className={`font-mono text-xs ${marketState ? (funding >= 0 ? "text-[#00c896]" : "text-[#f6465d]") : "text-zinc-300"}`}>{marketState ? `${funding} bps/h, cap 100` : "—"}</span>
+                  </div>
+                  <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4" title="Reads from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending.">
+                    <span className="text-[10px] leading-tight text-zinc-500">Open interest</span>
+                    <span className="font-mono text-xs text-zinc-300">{marketState ? fmtCompact(oiNotional) : "—"}</span>
+                  </div>
                 </div>
                 <div className="px-3 pt-2">
                   <div className="mb-2 flex items-center gap-1">
                     {TIMEFRAMES.map((t) => (
                       <button key={t.id} onClick={() => setTimeframe(t.id)}
-                        className={`rounded-md px-2.5 py-1 font-mono text-xs font-bold ${timeframe === t.id ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"}`}>
+                        className={`rounded-md px-2.5 py-1 font-mono text-xs font-bold transition-colors ${timeframe === t.id ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"}`}>
                         {t.label}
                       </button>
                     ))}
-                    <span className="ml-2 text-[11px] text-zinc-600">TradingView style chart, drag to pan, scroll to zoom, hover for OHLC</span>
+                    <span className="ml-2 text-[11px] text-zinc-600">TradingView style chart, drag to pan, zoom with the buttons or pinch, hover for OHLC</span>
                   </div>
-                  <LiveChart symbol={market.base} decimals={market.decimals} livePrice={price} timeframe={timeframe} historyPts={historyPts[market.base] || []} status={historyStatus[market.base]} onRetry={retryHistory} />
-                  <p className="mt-1 text-[11px] text-zinc-600">Mark price, {source}. Pyth feed {shortHex(market.feedId, 12)}. Onchain mark {marketState ? fmtUsd(marketState.markPrice, market.decimals) : "not initialized yet, connect a wallet and sync the market to read it onchain"}.</p>
+                  <LiveChart symbol={market.base} decimals={market.decimals} livePrice={price} timeframe={timeframe} bars={chartBars} status={chartData.status} onRetry={retryChart} volume24h={vol24} chartSource={chartData.source} />
+                  <p className="mt-1 text-[11px] leading-relaxed text-zinc-600">Mark price, {source}. Pyth feed {shortHex(market.feedId, 12)}. Onchain mark {marketState ? fmtUsd(marketState.markPrice, market.decimals) : "not initialized yet, connect a wallet and sync the market to read it onchain"}. {!marketState && "Open interest, Long open, and Short open read from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending."}</p>
                 </div>
               </motion.div>
             </AnimatePresence>
@@ -597,8 +736,8 @@ function Terminal() {
                 <div className="flex justify-between"><span className="text-zinc-500">Margin needed</span><span className="font-mono">${margin.toFixed(2)}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-500">Liquidation price</span><span className="font-mono">${liq.toFixed(2)}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-500">Your collateral</span><span className="font-mono">{position ? position.collateral.toFixed(4) : "0"} SOL</span></div>
-                <div className="flex justify-between"><span className="text-zinc-500">Long open</span><span className="font-mono">{marketState ? `${marketState.totalLong.toFixed(4)} ${market.base}` : "not initialized"}</span></div>
-                <div className="flex justify-between"><span className="text-zinc-500">Short open</span><span className="font-mono">{marketState ? `${marketState.totalShort.toFixed(4)} ${market.base}` : "not initialized"}</span></div>
+                <div className="flex justify-between"><span className="text-zinc-500">Long open</span><span className="font-mono" title="Reads from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending.">{marketState ? `${marketState.totalLong.toFixed(4)} ${market.base}` : "—"}</span></div>
+                <div className="flex justify-between"><span className="text-zinc-500">Short open</span><span className="font-mono" title="Reads from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending.">{marketState ? `${marketState.totalShort.toFixed(4)} ${market.base}` : "—"}</span></div>
               </div>
               <motion.button whileTap={{ scale: 0.98 }} onClick={openTrade} disabled={!!busy || !wallet.publicKey}
                 className={`mt-3 w-full rounded-md py-3 text-sm font-bold disabled:opacity-50 ${side === "long" ? "bg-[#AB9FF2] text-black" : "bg-[#f6465d] text-white"}`}>
@@ -616,27 +755,27 @@ function Terminal() {
               <>
               <h2 className="mb-2 flex items-center gap-1.5 text-xs font-bold"><BookOpen className="h-3.5 w-3.5 text-[#AB9FF2]" /> Order book, indicative vAMM depth</h2>
               <p className="mb-2 text-[11px] text-zinc-600">Not a real order book. Prices step 0.1 percent from the mark, sizes are indicative vAMM depth around the mark.</p>
-              <div className="font-mono text-[11px]">
-                <div className="flex justify-between text-zinc-600"><span>Price, USD</span><span>Size, {market.base}</span><span>Total, USD</span></div>
+              <div className="font-mono text-[11px] tabular-nums">
+                <div className="flex justify-between px-1 text-zinc-600"><span className="flex-1">Price, USD</span><span className="w-20 text-right">Size, {market.base}</span><span className="w-24 text-right">Total, USD</span></div>
                 {asks.map((r, i) => (
-                  <div key={`a${i}`} className="relative flex justify-between py-0.5">
+                  <div key={`a${i}`} className="relative flex justify-between rounded px-1 py-0.5 transition-colors hover:bg-white/5">
                     <span className="absolute inset-y-0 right-0 bg-[#f6465d]/10" style={{ width: `${(r.size / maxBookSize) * 100}%` }} />
-                    <span className="relative text-[#f6465d]">{fmtUsd(r.price, market.decimals)}</span>
-                    <span className="relative text-zinc-300">{r.size.toFixed(2)}</span>
-                    <span className="relative text-zinc-500">{fmtCompact(r.total)}</span>
+                    <span className="relative flex-1 text-[#f6465d]">{fmtUsd(r.price, market.decimals)}</span>
+                    <span className="relative w-20 text-right text-zinc-300">{r.size.toFixed(2)}</span>
+                    <span className="relative w-24 text-right text-zinc-500">{fmtCompact(r.total)}</span>
                   </div>
                 ))}
-                <div className="flex items-center justify-between border-y border-[#1c2330] py-1">
+                <div className="flex items-center justify-between border-y border-[#1c2330] px-1 py-1">
                   <span className="text-zinc-500">Mark</span>
                   <PriceTick price={price} decimals={market.decimals} />
                   <span className="text-zinc-500">Spread 0.2%</span>
                 </div>
                 {bids.map((r, i) => (
-                  <div key={`b${i}`} className="relative flex justify-between py-0.5">
+                  <div key={`b${i}`} className="relative flex justify-between rounded px-1 py-0.5 transition-colors hover:bg-white/5">
                     <span className="absolute inset-y-0 right-0 bg-[#00c896]/10" style={{ width: `${(r.size / maxBookSize) * 100}%` }} />
-                    <span className="relative text-[#00c896]">{fmtUsd(r.price, market.decimals)}</span>
-                    <span className="relative text-zinc-300">{r.size.toFixed(2)}</span>
-                    <span className="relative text-zinc-500">{fmtCompact(r.total)}</span>
+                    <span className="relative flex-1 text-[#00c896]">{fmtUsd(r.price, market.decimals)}</span>
+                    <span className="relative w-20 text-right text-zinc-300">{r.size.toFixed(2)}</span>
+                    <span className="relative w-24 text-right text-zinc-500">{fmtCompact(r.total)}</span>
                   </div>
                 ))}
               </div>
@@ -710,31 +849,31 @@ function Terminal() {
                           <tr className="text-xs text-zinc-500">
                             <th className="py-1 pr-3 font-medium">Market</th>
                             <th className="py-1 pr-3 font-medium">Side</th>
-                            <th className="py-1 pr-3 font-medium">Size</th>
-                            <th className="py-1 pr-3 font-medium">Entry price</th>
-                            <th className="py-1 pr-3 font-medium">Mark price</th>
-                            <th className="py-1 pr-3 font-medium">Unrealized PnL</th>
-                            <th className="py-1 pr-3 font-medium">Liquidation</th>
-                            <th className="py-1 pr-3 font-medium">Margin</th>
-                            <th className="py-1 pr-3 font-medium">Take Profit</th>
-                            <th className="py-1 pr-3 font-medium">Stop Loss</th>
-                            <th className="py-1 pr-3 font-medium">Collateral</th>
+                            <th className="py-1 pr-3 text-right font-medium">Size</th>
+                            <th className="py-1 pr-3 text-right font-medium">Entry price</th>
+                            <th className="py-1 pr-3 text-right font-medium">Mark price</th>
+                            <th className="py-1 pr-3 text-right font-medium">Unrealized PnL</th>
+                            <th className="py-1 pr-3 text-right font-medium">Liquidation</th>
+                            <th className="py-1 pr-3 text-right font-medium">Margin</th>
+                            <th className="py-1 pr-3 text-right font-medium">Take Profit</th>
+                            <th className="py-1 pr-3 text-right font-medium">Stop Loss</th>
+                            <th className="py-1 pr-3 text-right font-medium">Collateral</th>
                             <th className="py-1 font-medium"></th>
                           </tr>
                         </thead>
                         <tbody>
-                          <tr className="border-t border-[#1c2330]">
+                          <tr className="border-t border-[#1c2330] transition-colors hover:bg-white/[0.03]">
                             <td className="py-2 pr-3 font-semibold">{market.symbol}</td>
                             <td className={`py-2 pr-3 font-mono font-bold ${posSide === "long" ? "text-[#00c896]" : "text-[#f6465d]"}`}>{posSide === "long" ? "Long" : "Short"}</td>
-                            <td className="py-2 pr-3 font-mono">{Math.abs(position.size).toFixed(4)} {market.base}</td>
-                            <td className="py-2 pr-3 font-mono">{fmtUsd(position.entryPrice, market.decimals)}</td>
-                            <td className="py-2 pr-3 font-mono">{fmtUsd(price, market.decimals)}</td>
-                            <td className={`py-2 pr-3 font-mono ${pnl >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>${pnl.toFixed(2)}</td>
-                            <td className="py-2 pr-3 font-mono">{fmtUsd(liq, market.decimals)}</td>
-                            <td className="py-2 pr-3 font-mono">${posMargin.toFixed(2)}</td>
-                            <td className="py-2 pr-3 font-mono">{curTpSl?.tp ? fmtUsd(curTpSl.tp, market.decimals) : "none"}</td>
-                            <td className="py-2 pr-3 font-mono">{curTpSl?.sl ? fmtUsd(curTpSl.sl, market.decimals) : "none"}</td>
-                            <td className="py-2 pr-3 font-mono">{position.collateral.toFixed(4)} SOL</td>
+                            <td className="py-2 pr-3 text-right font-mono">{Math.abs(position.size).toFixed(4)} {market.base}</td>
+                            <td className="py-2 pr-3 text-right font-mono">{fmtUsd(position.entryPrice, market.decimals)}</td>
+                            <td className="py-2 pr-3 text-right font-mono">{fmtUsd(price, market.decimals)}</td>
+                            <td className={`py-2 pr-3 text-right font-mono ${pnl >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>${pnl.toFixed(2)}</td>
+                            <td className="py-2 pr-3 text-right font-mono">{fmtUsd(liq, market.decimals)}</td>
+                            <td className="py-2 pr-3 text-right font-mono">${posMargin.toFixed(2)}</td>
+                            <td className="py-2 pr-3 text-right font-mono">{curTpSl?.tp ? fmtUsd(curTpSl.tp, market.decimals) : "none"}</td>
+                            <td className="py-2 pr-3 text-right font-mono">{curTpSl?.sl ? fmtUsd(curTpSl.sl, market.decimals) : "none"}</td>
+                            <td className="py-2 pr-3 text-right font-mono">{position.collateral.toFixed(4)} SOL</td>
                             <td className="py-2">
                               <button onClick={closeTrade} disabled={!!busy} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90 disabled:opacity-50">
                                 {busy === `Close ${market.base} position` ? "Closing..." : "Close, Falcon signed"}
