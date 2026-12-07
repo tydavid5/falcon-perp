@@ -7,6 +7,7 @@ import { AnchorProvider, BN, Program } from "@coral-xyz/anchor";
 import { AnimatePresence, motion } from "framer-motion";
 import { Activity, ArrowDownRight, ArrowUpRight, Wallet, Zap, BookOpen, History, ListOrdered } from "lucide-react";
 import { FalconMark } from "./FalconMark";
+import { GlowButton, TapButton } from "./MotionButton";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { LiveChart, TIMEFRAMES, type Timeframe, type HistPoint, type CandleBar } from "./LiveChart";
 import type { UTCTimestamp } from "lightweight-charts";
@@ -50,45 +51,11 @@ function liqPrice(entry: number, lev: number, isLong: boolean): number {
   return isLong ? entry * (1 - head) : entry * (1 + head);
 }
 
-// A button that always answers the tap. When it is going to respond it
-// plays a strong purple glow that lingers about 0.65 seconds after release
-// (fp-pop), so the answer is still visible in a still screenshot. When it
-// cannot respond, because of a blocked reason, it shows a red tint plus a
-// shake that also lingers (fp-deny) and reports the reason through
-// onBlocked, so the caller can show the reason inline right next to the
-// button instead of in a banner far away. A blocked tap stops propagation,
-// so the page wide click feedback does not play a success glow for it.
-function GlowButton(props: {
-  onClick?: () => void;
-  blockedReason?: string | null;
-  onBlocked?: (reason: string) => void;
-  disabled?: boolean;
-  className?: string;
-  title?: string;
-  children: React.ReactNode;
-}) {
-  const [pop, setPop] = useState(false);
-  const [deny, setDeny] = useState(false);
-  const handle = (e: React.MouseEvent) => {
-    if (props.disabled) return;
-    if (props.blockedReason) {
-      e.stopPropagation();
-      props.onBlocked?.(props.blockedReason);
-      setDeny(true);
-      setTimeout(() => setDeny(false), 650);
-      return;
-    }
-    setPop(true);
-    setTimeout(() => setPop(false), 650);
-    props.onClick?.();
-  };
-  return (
-    <button type="button" title={props.title} disabled={props.disabled} onClick={handle}
-      className={`${props.className ?? ""} fp-btn ${pop ? "fp-pop" : ""} ${deny ? "fp-deny" : ""}`}>
-      {props.children}
-    </button>
-  );
-}
+// Interaction feedback lives in src/MotionButton.tsx now, driven by
+// Motion (formerly Framer Motion) through React state and inline styles,
+// not by toggling CSS classes from a document click listener. The old
+// class based version produced no visible glow in a real browser check,
+// so it was replaced rather than patched.
 
 // Verdict first text: the first line of a result is bold and coloured by
 // its verdict word, PASSED green, FAILED red, BLOCKED amber, so a first
@@ -602,21 +569,9 @@ function Terminal() {
     return () => clearTimeout(t);
   }, [programDeployed]);
 
-  // Page wide tap feedback: every button on the page, not just the main
-  // actions, gets a strong purple glow that lingers about 0.65 seconds
-  // after the click, so a tap always answers visibly. GlowButtons handle
-  // their own feedback and stop propagation on blocked taps, so this
-  // listener never plays a success glow for a rejected tap.
-  useEffect(() => {
-    const onClick = (e: MouseEvent) => {
-      const btn = (e.target as HTMLElement | null)?.closest?.("button") as HTMLButtonElement | null;
-      if (!btn || btn.disabled || btn.classList.contains("fp-pop")) return;
-      btn.classList.add("fp-pop");
-      setTimeout(() => btn.classList.remove("fp-pop"), 650);
-    };
-    document.addEventListener("click", onClick);
-    return () => document.removeEventListener("click", onClick);
-  }, []);
+  // Tap feedback is driven by the Motion buttons themselves now. The old
+  // page wide click listener that toggled CSS classes is gone, it produced
+  // no visible glow in a real browser check.
 
   // The margin error box and the drill result scroll themselves into view
   // when they appear, so the answer is never hidden below the fold.
@@ -1190,10 +1145,10 @@ function Terminal() {
   const maxBookSize = Math.max(...asks.map((r) => r.size), ...bids.map((r) => r.size), 1);
 
   const tabBtn = (t: typeof bottomTab, label: string, icon: React.ReactNode) => (
-    <button key={t} onClick={() => setBottomTab(t)}
-      className={`fp-btn flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-xs font-semibold transition-colors hover:bg-white/5 ${bottomTab === t ? "border-[#AB9FF2] text-white" : "border-transparent text-zinc-500 hover:text-zinc-300"}`}>
+    <TapButton key={t} onClick={() => setBottomTab(t)}
+      className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-xs font-semibold transition-colors hover:bg-white/5 ${bottomTab === t ? "border-[#AB9FF2] text-white" : "border-transparent text-zinc-500 hover:text-zinc-300"}`}>
       {icon}{label}
-    </button>
+    </TapButton>
   );
 
   return (
@@ -1214,31 +1169,31 @@ function Terminal() {
               const ch = change24h[m.base];
               const active = marketId === m.id;
               return (
-                <button key={m.id} onClick={() => onMarketSwitch(m.id)}
-                  className={`fp-btn relative shrink-0 rounded-md px-3 py-1 text-left transition ${active ? "bg-[#151b26]" : "hover:bg-white/5"}`}>
+                <TapButton key={m.id} onClick={() => onMarketSwitch(m.id)}
+                  className={`relative shrink-0 rounded-md px-3 py-1 text-left transition-colors ${active ? "bg-[#151b26]" : "hover:bg-white/5"}`}>
                   {active && <motion.span layoutId="market-tab" className="absolute inset-x-0 top-0 h-0.5 bg-[#AB9FF2]" />}
                   <span className={`block text-xs font-bold ${active ? "text-white" : "text-zinc-400"}`}>{m.symbol}</span>
                   <span className="flex items-center gap-2 font-mono text-[11px]">
                     <span className="text-zinc-300">${p.toLocaleString("en-US", { maximumFractionDigits: m.decimals })}</span>
                     <span className={ch === null ? "text-zinc-500" : ch >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}>{ch === null ? "n/a" : `${ch >= 0 ? "+" : ""}${ch.toFixed(2)}%`}</span>
                   </span>
-                </button>
+                </TapButton>
               );
             })}
           </nav>
           <div className="flex shrink-0 items-center gap-2">
             <div className="flex shrink-0 items-center rounded-md bg-[#0d1117] p-0.5" title="Demo Trading fills at the live mark price with local bookkeeping, no onchain transactions. Onchain mode uses the deployed program.">
               {(["demo", "onchain"] as const).map((m) => (
-                <button key={m} onClick={() => setMode(m)} className={`fp-btn rounded px-2 py-1 text-[11px] font-bold ${mode === m ? "bg-[#AB9FF2] text-black" : "text-zinc-400 hover:text-zinc-200"}`}>{m === "demo" ? "Demo Trading" : "Onchain"}</button>
+                <TapButton key={m} onClick={() => setMode(m)} className={`rounded px-2 py-1 text-[11px] font-bold ${mode === m ? "bg-[#AB9FF2] text-black" : "text-zinc-400 hover:text-zinc-200"}`}>{m === "demo" ? "Demo Trading" : "Onchain"}</TapButton>
               ))}
             </div>
-            <button
+            <TapButton
               onClick={() => { setBottomTab("quantum"); document.getElementById("bottom-tabs")?.scrollIntoView({ behavior: "smooth" }); }}
               title={isRegistered ? (mode === "demo" ? "Falcon-512 identity DEMO registered locally in this browser. Tap for details." : "Falcon-512 identity registered onchain. Tap for details.") : "Falcon-512 not registered: no Falcon-512 keypair has been created in this browser and registered yet. Tap for details."}
-              className={`fp-btn hidden items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold md:flex ${isRegistered ? "bg-[#AB9FF2]/10 text-[#AB9FF2]" : "bg-white/5 text-zinc-400 hover:text-zinc-200"}`}>
+              className={`hidden items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold md:flex ${isRegistered ? "bg-[#AB9FF2]/10 text-[#AB9FF2]" : "bg-white/5 text-zinc-400 hover:text-zinc-200"}`}>
               {isRegistered ? <FalconMark className="h-3.5 w-3.5" /> : <span className="h-2 w-2 rounded-full bg-zinc-500" />}
               Falcon-512 {isRegistered ? (mode === "demo" ? "DEMO registered" : "verified") : "not registered"}
-            </button>
+            </TapButton>
             <WalletMultiButton className="!h-8 !rounded-md !bg-[#AB9FF2] !text-sm !font-bold !text-black" />
           </div>
         </div>
@@ -1255,7 +1210,7 @@ function Terminal() {
 
       {visibleNotice && (
         <div className="border-b border-amber-400/40 bg-amber-400/10 px-3 py-2 text-sm text-amber-200">
-          {visibleNotice} <button className="underline" onClick={dismissNotice}>Dismiss</button>
+          {visibleNotice} <TapButton className="underline" onClick={dismissNotice}>Dismiss</TapButton>
         </div>
       )}
 
@@ -1313,10 +1268,10 @@ function Terminal() {
                 <div className="px-3 pt-2">
                   <div className="mb-2 flex items-center gap-1">
                     {TIMEFRAMES.map((t) => (
-                      <button key={t.id} onClick={() => setTimeframe(t.id)}
-                        className={`fp-btn rounded-md px-2.5 py-1 font-mono text-xs font-bold transition-colors ${timeframe === t.id ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"}`}>
+                      <TapButton key={t.id} onClick={() => setTimeframe(t.id)}
+                        className={`rounded-md px-2.5 py-1 font-mono text-xs font-bold transition-colors ${timeframe === t.id ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"}`}>
                         {t.label}
-                      </button>
+                      </TapButton>
                     ))}
                     <span className="ml-2 text-[11px] text-zinc-600">TradingView style chart, drag to pan, zoom with the buttons or pinch, hover for OHLC</span>
                   </div>
@@ -1388,7 +1343,7 @@ function Terminal() {
                                   <td className="py-2 pr-3 text-right font-mono">{p.sl ? fmtUsd(p.sl, m.decimals) : "none"}</td>
                                   <td className="py-2 pr-3 text-right font-mono">{p.collateralSol.toFixed(4)} SOL</td>
                                   <td className="py-2">
-                                    <button onClick={() => demoClosePosition(p.id, "closed by you")} className="fp-btn rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90">Close (Demo)</button>
+                                    <TapButton onClick={() => demoClosePosition(p.id, "closed by you")} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90">Close (Demo)</TapButton>
                                   </td>
                                 </tr>
                               );
@@ -1443,9 +1398,9 @@ function Terminal() {
                               <td className="py-2 pr-3 text-right font-mono">{curTpSl?.sl ? fmtUsd(curTpSl.sl, market.decimals) : "none"}</td>
                               <td className="py-2 pr-3 text-right font-mono">{position.collateral.toFixed(4)} SOL</td>
                               <td className="py-2">
-                                <button onClick={closeTrade} disabled={!!busy} className="fp-btn rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90 disabled:opacity-50">
+                                <TapButton onClick={closeTrade} disabled={!!busy} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90 disabled:opacity-50">
                                   {busy === `Close ${market.base} position` ? "Closing..." : "Close, Falcon signed"}
-                                </button>
+                                </TapButton>
                               </td>
                             </tr>
                           </tbody>
@@ -1465,7 +1420,7 @@ function Terminal() {
                           {demo.orders.map((o) => (
                             <li key={o.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white/5 p-2">
                               <span><span className="font-bold text-[#AB9FF2]">DEMO</span> {o.side === "long" ? "Buy Long" : "Sell Short"} {o.size.toFixed(4)} {MARKETS[o.marketId].base} {o.leverage}x at {fmtUsd(o.limitPrice, MARKETS[o.marketId].decimals)}, mark now {fmtUsd(prices[MARKETS[o.marketId].base], MARKETS[o.marketId].decimals)}</span>
-                              <button onClick={() => { setDemo((prev) => prev ? { ...prev, orders: prev.orders.filter((x) => x.id !== o.id) } : prev); setNotice("DEMO limit order cancelled. No onchain transaction."); }} className="fp-btn rounded-md border border-[#1c2330] bg-white/5 px-3 py-1.5 text-xs font-semibold">Cancel</button>
+                              <TapButton onClick={() => { setDemo((prev) => prev ? { ...prev, orders: prev.orders.filter((x) => x.id !== o.id) } : prev); setNotice("DEMO limit order cancelled. No onchain transaction."); }} className="rounded-md border border-[#1c2330] bg-white/5 px-3 py-1.5 text-xs font-semibold">Cancel</TapButton>
                             </li>
                           ))}
                         </ul>
@@ -1543,11 +1498,15 @@ function Terminal() {
                       className="rounded-md border border-[#1c2330] bg-white/5 px-4 py-2 text-sm font-semibold hover:bg-white/10 disabled:opacity-50">
                       <Zap className="mr-1 inline h-4 w-4" /> Run quantum drill{mode === "demo" ? " (Demo)" : ""}
                     </GlowButton>
-                    <button onClick={signTestIntent} className="fp-btn rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-4 py-2 text-sm font-semibold text-[#AB9FF2] hover:bg-[#AB9FF2]/20">
+                    <TapButton onClick={signTestIntent} className="rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-4 py-2 text-sm font-semibold text-[#AB9FF2] hover:bg-[#AB9FF2]/20">
                       Sign a test intent offchain
-                    </button>
+                    </TapButton>
                   </div>
-                  {hints.register && <p data-hint="register" className="mt-2 max-w-3xl text-xs text-amber-300">{hints.register}</p>}
+                  <AnimatePresence>
+                    {hints.register && (
+                      <motion.p key="register-hint" data-hint="register" initial={{ opacity: 0, y: -6, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -4 }} transition={{ type: "spring", stiffness: 500, damping: 30 }} className="mt-2 max-w-3xl text-xs text-amber-300">{hints.register}</motion.p>
+                    )}
+                  </AnimatePresence>
                   {mode === "demo" && <p className="mt-2 max-w-3xl text-[11px] text-[#d6ccff]">Demo Trading is on. Registering records your Falcon-512 identity locally as DEMO registered, and the drill runs as a labelled simulation against your demo margin. Nothing here touches the chain.</p>}
                   {!quantumSafe && <p className="mt-2 text-[11px] text-zinc-500">Quantum Safe Mode is off, so the drill button is disabled. Turn it on above to run the drill.</p>}
                   {!lastIntent && <p className="mt-2 text-[11px] text-zinc-500">No intent signed yet. Sign a test intent offchain to try Verify signature and the negative test without a wallet or a deployed program.</p>}
@@ -1557,15 +1516,19 @@ function Terminal() {
                       Pubkey hash {shortHex(toHex(identity.publicKeyHash), 16)}
                     </div>
                   )}
-                  {drillResult && <p data-drill-result className="mt-3 max-w-3xl whitespace-pre-line rounded-md bg-white/5 p-3 text-sm leading-relaxed text-zinc-300"><VerdictText text={drillResult} /></p>}
+                  <AnimatePresence>
+                    {drillResult && (
+                      <motion.p key="drill-result" data-drill-result initial={{ opacity: 0, y: -6, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -4 }} transition={{ type: "spring", stiffness: 500, damping: 30 }} className="mt-3 max-w-3xl whitespace-pre-line rounded-md bg-white/5 p-3 text-sm leading-relaxed text-zinc-300"><VerdictText text={drillResult} /></motion.p>
+                    )}
+                  </AnimatePresence>
                   {lastIntent && (
                     <div className="mt-3 max-w-3xl rounded-md bg-white/5 p-3 font-mono text-xs text-zinc-300">
                       <div>Order hash {shortHex(toHex(lastIntent.orderHash), 16)}</div>
                       <div>Falcon sig hash {shortHex(toHex(lastIntent.signatureHash), 16)}</div>
                       <div>Falcon sig {shortHex(toHex(lastIntent.signature), 16)} , about 666 bytes</div>
                       <div className="mt-2 flex gap-2">
-                        <button className="fp-btn rounded bg-[#AB9FF2]/20 px-2 py-1 text-[#AB9FF2]" onClick={() => setVerifyResult(lastIntent.valid ? "Signature check PASSED: Falcon-512 signature valid." : "Signature check FAILED: Falcon-512 signature INVALID, do not trust this build.")}>Verify signature</button>
-                        <button className="fp-btn rounded bg-[#f6465d]/20 px-2 py-1 text-[#f6465d]" onClick={negativeTest}>Negative test, corrupt one byte</button>
+                        <TapButton className="rounded bg-[#AB9FF2]/20 px-2 py-1 text-[#AB9FF2]" onClick={() => setVerifyResult(lastIntent.valid ? "Signature check PASSED: Falcon-512 signature valid." : "Signature check FAILED: Falcon-512 signature INVALID, do not trust this build.")}>Verify signature</TapButton>
+                        <TapButton className="rounded bg-[#f6465d]/20 px-2 py-1 text-[#f6465d]" onClick={negativeTest}>Negative test, corrupt one byte</TapButton>
                       </div>
                       {verifyResult && <div className="mt-2 text-sm text-zinc-200"><VerdictText text={verifyResult} /></div>}
                     </div>
@@ -1580,13 +1543,13 @@ function Terminal() {
             <section className="border-b border-[#1c2330] p-3">
               <div className="mb-2 flex gap-1 rounded-md bg-[#0d1117] p-1">
                 {(["market", "limit"] as const).map((t) => (
-                  <button key={t} onClick={() => setOrderType(t)}
-                    className={`fp-btn flex-1 min-h-[36px] rounded-md py-1.5 text-xs font-bold capitalize ${orderType === t ? "bg-[#1c2330] text-white" : "text-zinc-500 hover:text-zinc-300"}`}>{t}</button>
+                  <TapButton key={t} onClick={() => setOrderType(t)}
+                    className={`flex-1 min-h-[36px] rounded-md py-1.5 text-xs font-bold capitalize ${orderType === t ? "bg-[#1c2330] text-white" : "text-zinc-500 hover:text-zinc-300"}`}>{t}</TapButton>
                 ))}
               </div>
               <div className="mb-2 grid grid-cols-2 gap-1 rounded-md bg-[#0d1117] p-1">
-                <button onClick={() => setSide("long")} className={`fp-btn rounded-md py-2 text-sm font-bold ${side === "long" ? "bg-[#AB9FF2] text-black" : "text-zinc-400 hover:text-white"}`}>Buy / Long</button>
-                <button onClick={() => setSide("short")} className={`fp-btn rounded-md py-2 text-sm font-bold ${side === "short" ? "bg-[#f6465d] text-white" : "text-zinc-400 hover:text-white"}`}>Sell / Short</button>
+                <TapButton onClick={() => setSide("long")} className={`rounded-md py-2 text-sm font-bold ${side === "long" ? "bg-[#AB9FF2] text-black" : "text-zinc-400 hover:text-white"}`}>Buy / Long</TapButton>
+                <TapButton onClick={() => setSide("short")} className={`rounded-md py-2 text-sm font-bold ${side === "short" ? "bg-[#f6465d] text-white" : "text-zinc-400 hover:text-white"}`}>Sell / Short</TapButton>
               </div>
               {orderType === "limit" && (
                 <div className="mb-2">
@@ -1643,7 +1606,7 @@ function Terminal() {
                 <input type="range" min={1} max={10} value={lev} onChange={(e) => setLev(parseInt(e.target.value))} className="h-8 w-full cursor-pointer accent-[#AB9FF2]" />
                 <div className="flex gap-1">
                   {[1, 2, 5, 10].map((v) => (
-                    <button key={v} onClick={() => setLev(v)} className={`fp-btn flex-1 min-h-[36px] rounded-md py-1.5 text-xs font-bold ${lev === v ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "bg-white/5 text-zinc-400"}`}>{v}x</button>
+                    <TapButton key={v} onClick={() => setLev(v)} className={`flex-1 min-h-[36px] rounded-md py-1.5 text-xs font-bold ${lev === v ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "bg-white/5 text-zinc-400"}`}>{v}x</TapButton>
                   ))}
                 </div>
               </div>
@@ -1661,7 +1624,11 @@ function Terminal() {
                 className={`mt-3 w-full rounded-md py-3 text-sm font-bold disabled:opacity-50 ${side === "long" ? "bg-[#AB9FF2] text-black" : "bg-[#f6465d] text-white"}`}>
                 {busy ? (mode === "demo" ? "Placing demo order..." : "Confirming onchain...") : wallet.publicKey ? mode === "demo" ? reduceOnly ? "Close DEMO position, Reduce Only" : `Place Order (Demo), ${side === "long" ? "Buy Long" : "Sell Short"}` : reduceOnly ? "Close position, Reduce Only, Falcon signed" : `Place Order, ${side === "long" ? "Buy Long" : "Sell Short"}, Falcon signed` : "Connect wallet to trade"}
               </GlowButton>
-              {hints.placeOrder && <p data-hint="placeOrder" className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">{hints.placeOrder}</p>}
+              <AnimatePresence>
+                {hints.placeOrder && (
+                  <motion.p key="placeOrder-hint" data-hint="placeOrder" initial={{ opacity: 0, y: -6, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -4 }} transition={{ type: "spring", stiffness: 500, damping: 30 }} className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">{hints.placeOrder}</motion.p>
+                )}
+              </AnimatePresence>
               <p className="mt-1.5 text-[11px] text-zinc-600">{mode === "demo" ? "Demo Trading: fills at the live mark price, no onchain transaction, no Falcon signature needed." : "Every order is signed twice, Ed25519 for the transaction and Falcon-512 for the order intent."}</p>
               {mode === "demo" && <p className="mt-1.5 rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-2 py-1.5 text-[11px] text-[#d6ccff]">Demo Trading is on. Deposit SOL into demo margin, then trade. Positions, orders, and PnL are local bookkeeping, they settle in demo margin, not onchain.</p>}
               {mode === "onchain" && programDeployed === false && <p className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">Onchain trading is paused until the program deploys on devnet. The order panel, chart, leverage, and Falcon signing all work now, and placing an order will say so instead of failing silently.</p>}
@@ -1669,8 +1636,8 @@ function Terminal() {
 
             <section className="border-b border-[#1c2330] p-3">
               <div className="mb-2 flex gap-1">
-                <button onClick={() => setBookTab("book")} className={`fp-btn flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${bookTab === "book" ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:text-zinc-300"}`}><BookOpen className="h-3.5 w-3.5" /> Order Book</button>
-                <button onClick={() => setBookTab("trades")} className={`fp-btn flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${bookTab === "trades" ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:text-zinc-300"}`}><History className="h-3.5 w-3.5" /> Recent Trades</button>
+                <TapButton onClick={() => setBookTab("book")} className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${bookTab === "book" ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:text-zinc-300"}`}><BookOpen className="h-3.5 w-3.5" /> Order Book</TapButton>
+                <TapButton onClick={() => setBookTab("trades")} className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${bookTab === "trades" ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:text-zinc-300"}`}><History className="h-3.5 w-3.5" /> Recent Trades</TapButton>
               </div>
               {bookTab === "book" && (
               <>
@@ -1728,7 +1695,7 @@ function Terminal() {
                   <div className="flex justify-between"><span>DEMO wallet balance</span><span className="font-mono">{demo.walletSol.toFixed(4)} SOL</span></div>
                   <div className="flex justify-between"><span>DEMO margin balance</span><span className="font-mono">{demo.marginSol.toFixed(4)} SOL</span></div>
                   <div className="flex justify-between"><span>Locked in DEMO positions</span><span className="font-mono">{demoLockedSol.toFixed(4)} SOL</span></div>
-                  <button onClick={syncDemoWallet} className="fp-btn mt-1 text-[#AB9FF2] underline">Sync wallet balance from chain</button>
+                  <TapButton onClick={syncDemoWallet} className="mt-1 text-[#AB9FF2] underline">Sync wallet balance from chain</TapButton>
                   <div className="mt-1 text-zinc-500">Local bookkeeping only, copied from your devnet wallet balance when you connected. Deposit and withdraw move SOL between these two balances, no onchain transaction.</div>
                 </div>
               )}
@@ -1769,13 +1736,15 @@ function Terminal() {
               {!wallet.publicKey && (
                 <p className="mt-2 text-[11px] text-zinc-500">Connect a devnet wallet first, then deposit and withdraw unlock.</p>
               )}
-              {marginError && (
-                <div data-hint="margin" className="mt-2 rounded-md border border-[#f6465d]/40 bg-[#f6465d]/10 px-2 py-2 text-[11px] leading-snug text-red-200">
-                  {marginError}{" "}
-                  <button className="font-semibold underline" onClick={retryMargin}>Retry</button>{" "}
-                  <button className="underline" onClick={() => setMarginError(null)}>Dismiss</button>
-                </div>
-              )}
+              <AnimatePresence>
+                {marginError && (
+                  <motion.div key="margin-error" data-hint="margin" initial={{ opacity: 0, y: -6, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -4 }} transition={{ type: "spring", stiffness: 500, damping: 30 }} className="mt-2 rounded-md border border-[#f6465d]/40 bg-[#f6465d]/10 px-2 py-2 text-[11px] leading-snug text-red-200">
+                    {marginError}{" "}
+                    <TapButton className="font-semibold underline" onClick={retryMargin}>Retry</TapButton>{" "}
+                    <TapButton className="underline" onClick={() => setMarginError(null)}>Dismiss</TapButton>
+                  </motion.div>
+                )}
+              </AnimatePresence>
               <p className="mt-2 text-[11px] text-zinc-600">{mode === "demo" ? "Demo withdraw needs no Falcon signature, it is local bookkeeping. Onchain withdrawals need a Falcon signed intent, and in Quantum Safe Mode an Ed25519 only withdrawal is rejected onchain." : "Withdrawals need a Falcon signed intent. In Quantum Safe Mode an Ed25519 only withdrawal is rejected onchain."}</p>
               <p className="mt-2 text-[11px] text-zinc-600">Program {shortHex(PROGRAM_ID, 12)}, devnet. Markets are PDAs, one program, three markets.</p>
             </section>

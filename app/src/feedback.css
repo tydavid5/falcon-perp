@@ -1,20 +1,12 @@
-/* Button feedback for FalconPerp. Every tap must answer visibly, at the
-   moment of the tap, and the answer must still be visible in a still
-   screenshot taken just after release. A tap that is going to respond gets
-   a strong purple glow and a scale down that lingers about 0.65 seconds.
-   A tap that cannot respond gets a red tint plus a shake that also lingers
-   about 0.6 seconds, paired with an inline note right next to the button.
-   Solana purple #AB9FF2 throughout. */
+/* Button feedback for FalconPerp. The visible press, glow, shake, and
+   flash are driven by Motion in src/MotionButton.tsx through React state
+   and inline styles, not by CSS classes, because the old class based
+   version produced no visible glow in a real browser check. This file
+   only keeps the keyboard focus ring, the disabled cursor, and the tap
+   highlight removal. Solana purple #AB9FF2 throughout. */
 
 button {
   -webkit-tap-highlight-color: transparent;
-  transition: transform 120ms ease, box-shadow 200ms ease, background-color 150ms ease, opacity 150ms ease;
-}
-
-/* While held down: obvious scale down and a strong purple glow. */
-button:not(:disabled):active {
-  transform: scale(0.93);
-  box-shadow: 0 0 0 4px rgba(171, 159, 242, 0.85), 0 0 26px 6px rgba(171, 159, 242, 0.65);
 }
 
 button:focus-visible {
@@ -24,65 +16,4 @@ button:focus-visible {
 
 button:disabled {
   cursor: not-allowed;
-}
-
-.fp-btn:not(:disabled):active {
-  transform: scale(0.93);
-  box-shadow: 0 0 0 4px rgba(171, 159, 242, 0.85), 0 0 26px 6px rgba(171, 159, 242, 0.65);
-}
-
-/* Strong glow ring that plays right after a tap that is going to respond.
-   It holds most of its strength for the first half of the animation, so a
-   screenshot taken 200 to 300ms after the click still shows it clearly. */
-.fp-pop {
-  animation: fp-pop 650ms ease;
-}
-
-@keyframes fp-pop {
-  0% {
-    transform: scale(0.93);
-    box-shadow: 0 0 0 4px rgba(171, 159, 242, 0.9), 0 0 28px 8px rgba(171, 159, 242, 0.75);
-  }
-  45% {
-    transform: scale(0.97);
-    box-shadow: 0 0 0 4px rgba(171, 159, 242, 0.6), 0 0 22px 6px rgba(171, 159, 242, 0.5);
-  }
-  100% {
-    transform: scale(1);
-    box-shadow: 0 0 0 0 rgba(171, 159, 242, 0), 0 0 0 rgba(171, 159, 242, 0);
-  }
-}
-
-/* Red tint plus shake for a tap that cannot respond. It also holds, so the
-   rejection is visible after release, not only while held. */
-.fp-deny {
-  animation: fp-deny 600ms ease;
-}
-
-@keyframes fp-deny {
-  0% {
-    transform: translateX(0) scale(0.97);
-    background-color: rgba(246, 70, 93, 0.25);
-    box-shadow: 0 0 0 3px rgba(246, 70, 93, 0.85), 0 0 18px rgba(246, 70, 93, 0.6);
-  }
-  20% {
-    transform: translateX(-4px) scale(0.97);
-    background-color: rgba(246, 70, 93, 0.25);
-    box-shadow: 0 0 0 3px rgba(246, 70, 93, 0.85), 0 0 18px rgba(246, 70, 93, 0.6);
-  }
-  40% {
-    transform: translateX(4px) scale(0.97);
-    background-color: rgba(246, 70, 93, 0.2);
-    box-shadow: 0 0 0 3px rgba(246, 70, 93, 0.7), 0 0 16px rgba(246, 70, 93, 0.5);
-  }
-  60% {
-    transform: translateX(-3px) scale(0.98);
-    background-color: rgba(246, 70, 93, 0.15);
-    box-shadow: 0 0 0 3px rgba(246, 70, 93, 0.5), 0 0 12px rgba(246, 70, 93, 0.35);
-  }
-  100% {
-    transform: translateX(0) scale(1);
-    background-color: transparent;
-    box-shadow: 0 0 0 0 rgba(246, 70, 93, 0), 0 0 0 rgba(246, 70, 93, 0);
-  }
 }
