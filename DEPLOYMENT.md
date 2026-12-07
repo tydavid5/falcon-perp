@@ -5,6 +5,103 @@ Live demo: https://falcon-perp.vercel.app
 Repo working copy: ~/workspace/solana-falcon-perp
 Repo: https://github.com/tydavid5/falcon-perp
 
+## Vault settlement upgrade, Dec 7 2026 (C1, C2, C3)
+
+Three deploys landed today, same program ID. The first two carried a transfer
+path that the verification cycle caught before any user hit it, and the third
+is the verified one. No user funds were touched; only the deploy wallet traded.
+
+### What was wrong
+
+- C1, phantom profit: close_position wrote PnL into the collateral field but
+  moved no lamports, so a profit was not backed and a full withdraw failed.
+- C2, liquidation could never fire: the check used collateral alone, so for a
+  SOL-denominated market the mark cancelled out of the ratio and it never
+  moved with price. A position whose loss exceeded its collateral could
+  neither close nor liquidate.
+- C3, permissionless mark: update_mark accepted any price from any signer,
+  and close settles at the mark while liquidation reads it, so an extreme
+  mark could grief-liquidate positions.
+- Found by the verification cycle, not the audit: the System Program
+  transfer refuses a source that carries data, and the vault and position
+  accounts both carry data. The first settlement build used a System Program
+  CPI and every close failed onchain with "Transfer: from must not carry
+  data". The same latent bug was in liquidate and withdraw, which also moved
+  lamports out of the position account through the System Program. All three
+  now move lamports directly, which the program can do because it owns both
+  accounts. Deposit still uses the System Program CPI because its source is
+  the user wallet, which carries no data.
+
+### The fix, in the final program
+
+- close_position settles PnL through the market vault by direct lamport
+  moves, then reconciles the collateral field to the position account's
+  actual lamport balance minus the rent-exempt minimum, so the field always
+  equals what can actually be withdrawn. A loss bigger than the balance
+  transfers only up to balance minus rent and the field floors at 0, so a
+  wiped-out position can always close. The vault pays a profit only if it
+  holds the profit plus its rent minimum, otherwise the close fails with
+  VaultInsufficientFunds (6012) instead of creating a phantom profit.
+- liquidate uses equity, collateral plus unrealized PnL at the mark, signed
+  by side, over notional, and fires below 500 bps maintenance. It moves
+  every spendable lamport in the position to the vault.
+- update_mark stays permissionless but rejects a mark more than 10 percent
+  away from the current vAMM price, error MarkOutOfRange (6013). The
+  frontend posts the live price from the user wallet before every open and
+  close, so that flow is unchanged.
+- ClosePosition gained vault and systemProgram accounts. The frontend close
+  call passes both, live bundle index-BMeWRfgP.js, verified live to contain
+  the vault account and both new error names. No other UI, copy, or logic
+  changed in this upgrade.
+
+### Deploys, same program ID 67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ
+
+- Deploy 1, slot 530508451, tx 2TKZVHH9JhBb7ordPkJHjYfbAFKpzqhm7i2cmSq82GTjYfRzUBMgMpjBAmq6ipC7bxgchm3cqVphnczr8WhYU29g, data 302,920 bytes: vault settlement only, via System Program CPI. Superseded, close failed onchain.
+- Deploy 2, slot 530510300, tx 5E8KSJdw5MAuEuX7Fvehje9aJNbxwckyT4cgqKFj4ZPGX6yznTCwdceiLGzd5xr5fd8Dcvup1Q3LFHBC8hb4vkfe, data 304,792 bytes: settlement plus reconciliation plus C2 plus C3, still via System Program CPI. Superseded, close failed the same way.
+- Deploy 3, FINAL, slot 530512540, tx 41XQmGiip3cV7GVnY7jNkZrMY2evRh5y1GxyqojAbeapnUs4rhYMYupM5CoUf7vfDabBu7LxAA9VQQAQPAjFScpr, data 303,224 bytes: direct lamport moves in close, liquidate, and withdraw. Verified onchain below. 10 Rust unit tests pass, including new tests for the equity ratio and the 10 percent mark bound.
+
+### Vault seeds, 1 SOL each from the deploy wallet
+
+- SOL vault 2p8ZcJGpJH5TKE3xwyZJYKycMXYK1BHrFW29TgkF9gtL: tx 4A6XQLkn31vvn18JmrGa6eDtdh16veSBZDY6zBcXkCqzsXyzooDKrjFEDuvxcYApnUgadrEpMwbCB6aPTxp2k34f
+- BTC vault 5XB4YtXRnPBmJxksdhW93J82fgudrmx7ix3bJpt2azta: tx agSFSdqqHanyB3h6fX5TnVM6npvtYmwEBtRhDinPp65VVx6h9kZXGZuyWUxbh2RuPmRjazoXCx8J7N3s7DPCmb8
+- ETH vault TQPMH3VUGdhzvgo7ZVeBd5nyuueWBsweoevU3JsP8dC: tx 37WTbM91kbb4GuxPrigXSFBeER3M8QYqhTBNxG2eZSUHm1g5Z4yd76hi5zoJkxCYEjWXuNzx6XfMc4JHayLfwDAb
+- Each vault held 1.0003502 SOL after seeding (1 SOL plus 0.0003502 rent). Deploy wallet was 5.74128485 SOL before seeding, 2.71093545 SOL after.
+
+### Verification cycle, deploy wallet only, Dec 7 2026
+
+Full script at scripts/verify-settlement.mjs. All amounts exact to the lamport.
+
+- C3 negative test: a mark 20 percent above the vAMM price was rejected with MarkOutOfRange (6013).
+- Cleanup close of the position left open by the interrupted first run: long 1 SOL, entry $62.619063, collateral 0.55 SOL. Close tx 3N5WaBg22vSPwUPGcFc9bL6d3cnTZhSHDG7GDdxTigUn5jiVx1RfNaLjqFLfFvUwSRedtkHaMigTfL9GME62QtDZ. After: collateral field 0.565423537, balance 0.566288737, field equals balance minus 0.0008652 rent exactly. Vault paid 0.015423537 SOL profit.
+- Cycle A, long profit close, full withdraw: deposit 0.5 SOL tx 5VWT4e8hXxx773DsMgjQWCRumgfjoNqAVdv1sTrT3HGYV2SoucYD41vTnEByx29e1iUQZCj3wAU3BByCWaJT4y8a. Open long 1 SOL 2x tx akDi1qYcpcVpeMS8VkoQVwH2yRmzNmbRYUyzbHwiKN5iVtJysmqp7v2zY8Vk7W37atXxhSBNKBzJWM9yzNQHxgZ, entry $62.619063. Mark $61.43 then $63.27. Close tx 32vr84ikmN778cCw2a4xm6X6m767uwtUxZkgUDjkBPuT9VGiCvjJGfNZ7tXL7jRiwdsgikeDAMs7GJyQsGRWJ7qT. After close: field 1.075711777, balance 1.076576977, field equals balance minus rent exactly. Vault delta minus 0.010288240 SOL, the profit. Withdraw full 1.075711777 tx 5QDGhp7W5YQfFbyKNHaKKYNAP3jGgrkdphAjbghurzoCWMzRfY5eNuyuGsugZH9vm5KDDsDTR2S6J7gPKtqxM8bB. Wallet delta 1.075701777, withdrawn minus 0.000005 fee exactly. Position after: collateral 0, balance 0.0008652 rent only.
+- Cycle B, short loss close, full withdraw: deposit 0.3 SOL tx 3NRPYoYF8SzXa77cthteJYatcNxF3P1hysaPsDAKRNxe89L5Bi7pQGCUPdxdmNZgP2BML3WUqextGZeYoDyBDhyy. Open short 0.5 SOL 2x tx 4BbvLpfFnmyfmNCPAQKuXWSnUEcpFRYmTo8yDjfT57FaER8qYJDu7yr9hJ6bk9daJr3M8Edk5DmKyAAxwGDU3ZdW. Mark $63.27. Close tx zJKY9piifBfopmjj9rWfyYWG9AzUgM5w9ZSnkpC3UNuSqz75JdykD1U33XZBBJVYuZniTQm98yvbGaPW9cZCNTL. After close: field 0.294855888, balance 0.295721088, field equals balance minus rent exactly. Vault delta plus 0.005144112 SOL, the loss paid in. Withdraw full 0.294855888 tx C9gqkhymmuNBVZsbwNZMTuu1K2vqCm3GeHQ7L8TXaNAD9WHjLX8hppiRpQc8fR1yrJY1tX8Nqn5khrfqcX1sRFs. Wallet delta 0.294850888, withdrawn minus fee exactly. Position after: collateral 0, balance rent only.
+- Cycle C, 10x long liquidated: deposit 0.03 SOL tx 5nbwRZ8YvMek8PK1gL9qDr5vx9991QVQCQYtP3JWV9vd9UAKAJWFAhEPV9W78Cwp4qGbb7Fnr2MfAARs4Fp3cX95. Open long 0.25 SOL 10x tx 3PckWGyKBT5EgZyYgvsxGZT9Y3srnhvh5uGsMxvXPLX9AEKcAUHa7g4qVb3G5KwEn6rSYTyCXnWEVzDU5CAJxMKP, entry $62.619063. Mark down 8 percent to $56.52. Liquidate tx 39Y77ZSihRrA5p1wEdpAo2sMvVruFSsTCJXXXPxCZFuDhNszn9UcMdKVTGWGgKU591TLyHQkahWAB3H7irUEm5ve. After: collateral 0, size 0, balance rent only. Vault delta plus 0.030000000 SOL exactly, the full liquidated collateral. Under the old collateral-only check this position would not have liquidated.
+- Mark restored to $61.43 after the cycles. Final deploy wallet balance 2.747465315 SOL. Final vault balances: SOL 1.009782535, BTC 1.0003502, ETH 1.0003502.
+
+### 5's open position, not touched
+
+5's short position BhBba9knH1jZVJKWQTQzyJmpFcoVithfJmSNttNC2x5q still holds
+1.1319652 SOL in lamports against a collateral field of 1.119410349 SOL.
+The new close reconciles the field to balance minus rent, so when he closes
+it the 0.0126 SOL excess is recovered into the field and becomes
+withdrawable. Nothing was closed or withdrawn for him.
+
+### v1 limitations of this upgrade, honest
+
+- A profit bigger than the vault's spendable balance fails the close with
+  VaultInsufficientFunds instead of paying out. Each vault holds 1 SOL seed,
+  so a single close paying more than about 1 SOL profit cannot settle. The
+  vaults need topping up as volume grows, and a later version should split
+  settlement or cap position size against vault funds.
+- The 10 percent mark bound is against the vAMM price, and the vAMM price
+  only moves when a trade opens or closes. If the live price drifts more
+  than 10 percent from the vAMM price, the frontend's pre-trade mark sync
+  fails and opens and closes block until the vAMM moves, and the vAMM can
+  only move through a trade. Mainnet needs a verified oracle, not this
+  bound.
+- Liquidation has no liquidator incentive in v1; anyone can call it but
+  nobody is paid to. The liquidated collateral goes to the market vault.
+
 ## Status, Dec 7 2026
 
 - Program DEPLOYED to devnet Dec 7 2026, slot 530406204, deploy tx 3GmX9UCpWoRzK5u2z65yFE75UusHvgpjvnLJoiMyUa4TKWH9dbgi88ELm9nzGHYbTGKGmXiFGoQ6Lb1MTuuNWGxT, program data account 8z1gcdbH5cH8YB6xDdWAz2qvS7yDBAU3yktD53kbt3dA, authority EiYP9RvvFAVU2SbjQBeC9ELS7GtBQUQNnoKcsHQMAdpo.

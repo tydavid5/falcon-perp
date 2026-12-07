@@ -587,6 +587,41 @@
      "isSigner": true,
      "writable": false,
      "signer": true
+    },
+    {
+     "name": "vault",
+     "isMut": true,
+     "isSigner": false,
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "type": "bytes",
+        "value": [
+         118,
+         97,
+         117,
+         108,
+         116
+        ]
+       },
+       {
+        "kind": "arg",
+        "type": "u8",
+        "path": "marketId"
+       }
+      ],
+      "programId": "67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ"
+     },
+     "writable": true,
+     "signer": false
+    },
+    {
+     "name": "systemProgram",
+     "isMut": false,
+     "isSigner": false,
+     "writable": false,
+     "signer": false
     }
    ],
    "args": [
@@ -1213,6 +1248,16 @@
    "code": 6011,
    "name": "MathOverflow",
    "msg": "Math overflow"
+  },
+  {
+   "code": 6012,
+   "name": "VaultInsufficientFunds",
+   "msg": "Vault does not hold enough lamports to pay this profit"
+  },
+  {
+   "code": 6013,
+   "name": "MarkOutOfRange",
+   "msg": "Mark is more than 10 percent away from the vAMM price"
   }
  ]
 }

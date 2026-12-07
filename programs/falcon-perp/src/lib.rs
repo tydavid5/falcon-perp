@@ -191,9 +191,43 @@ pub mod falcon_perp {
             market.quote_reserve = k / new_base;
             market.total_short -= -size;
         }
-        let new_collateral = position.collateral as i128 + pnl;
-        require!(new_collateral >= 0, FalconError::InsufficientMargin);
-        position.collateral = new_collateral as u64;
+        // Settle PnL through the market vault, then reconcile the collateral
+        // field to the position account's actual lamport balance minus rent,
+        // so the field always equals what can actually be withdrawn. A
+        // profit is paid out of the vault, a loss is paid into the vault.
+        // A loss bigger than the balance transfers only up to balance minus
+        // rent and the field floors at 0, so a wiped-out position can always
+        // close instead of erroring. Reconciling to the real balance also
+        // recovers any drift left by closes that ran before settlement
+        // existed, where the field and the balance had diverged.
+        // Lamports move directly, not through the System Program: its
+        // transfer refuses a source that carries data, and both the vault
+        // and the position are program-owned accounts with data, so the CPI
+        // always failed with "from must not carry data". The program can
+        // debit them directly because it owns them.
+        let rent = Rent::get()?;
+        let position_rent_min = rent.minimum_balance(position.to_account_info().data_len());
+        let position_lamports = position.to_account_info().lamports();
+        if pnl > 0 {
+            let amount = pnl as u64;
+            let vault_min = rent.minimum_balance(8);
+            require!(
+                ctx.accounts.vault.to_account_info().lamports() >= amount + vault_min,
+                FalconError::VaultInsufficientFunds
+            );
+            **ctx.accounts.vault.to_account_info().try_borrow_mut_lamports()? -= amount;
+            **position.to_account_info().try_borrow_mut_lamports()? += amount;
+        } else if pnl < 0 {
+            let loss = (-pnl) as u64;
+            let spendable = position_lamports.saturating_sub(position_rent_min);
+            let amount = loss.min(spendable);
+            if amount > 0 {
+                **position.to_account_info().try_borrow_mut_lamports()? -= amount;
+                **ctx.accounts.vault.to_account_info().try_borrow_mut_lamports()? += amount;
+            }
+        }
+        let settled_lamports = position.to_account_info().lamports();
+        position.collateral = settled_lamports.saturating_sub(position_rent_min);
         position.size = 0;
         position.last_order_hash = order_hash;
         position.last_falcon_sig_hash = falcon_sig_hash;
@@ -206,6 +240,13 @@ pub mod falcon_perp {
         let market = &mut ctx.accounts.market;
         require!(market.market_id == market_id, FalconError::BadMarketId);
         let vamm = vamm_price(market)?;
+        // update_mark stays permissionless so the frontend can post the live
+        // price from any user wallet before every open and close, but a new
+        // mark more than 10 percent away from the current vAMM price is
+        // rejected, so a caller cannot post an extreme mark and
+        // grief-liquidate positions. The mark can track the market but
+        // cannot jump. Mainnet needs a verified oracle instead of this bound.
+        require!(mark_in_range(vamm, price), FalconError::MarkOutOfRange);
         let diff_bps = (price as i128 - vamm as i128) * 10_000i128 / vamm as i128;
         let capped = diff_bps.clamp(-100, 100) as i64;
         market.funding_rate_bps = capped;
@@ -223,46 +264,33 @@ pub mod falcon_perp {
         require!(sol_price > 0, FalconError::BadPrice);
         let position = &mut ctx.accounts.position;
         require!(position.size != 0, FalconError::NoOpenPosition);
-        let notional = (position.size.abs() as i128 * market.mark_price as i128)
-            / PRICE_SCALE as i128;
-        let margin_ratio_bps = if notional > 0 {
-            collateral_usd_scaled(position.collateral, sol_price) * 10_000i128 / notional
-        } else {
-            10_000i128
-        };
+        let margin_ratio_bps = margin_ratio_bps(
+            position.collateral,
+            position.size,
+            position.entry_price,
+            market.mark_price,
+            sol_price,
+        );
         require!(
             margin_ratio_bps < MAINTENANCE_MARGIN_BPS as i128,
             FalconError::NotLiquidatable
         );
-        let remaining = position.collateral;
-        let trader_key = position.owner;
-        let bump = position.bump;
-        let market_id_bytes = [market_id];
-        let bump_bytes = [bump];
-        let seeds: &[&[u8]] = &[
-            b"position",
-            &market_id_bytes,
-            trader_key.as_ref(),
-            &bump_bytes,
-        ];
+        // Move every spendable lamport in the position to the vault. Direct
+        // lamport move, not a System Program transfer: the position account
+        // carries data, so the CPI would fail with "from must not carry
+        // data". This also recovers any drift between the collateral field
+        // and the balance, the same reconciliation as close.
+        let rent = Rent::get()?;
         let position_info = ctx.accounts.position.to_account_info();
-        let vault_info = ctx.accounts.vault.to_account_info();
-        let system_info = ctx.accounts.system_program.to_account_info();
-        let signer_seeds = &[seeds];
-        let cpi = CpiContext::new_with_signer(
-            system_info,
-            Transfer {
-                from: position_info,
-                to: vault_info,
-            },
-            signer_seeds,
-        );
+        let position_rent_min = rent.minimum_balance(position_info.data_len());
+        let spendable = position_info.lamports().saturating_sub(position_rent_min);
+        if spendable > 0 {
+            **position_info.try_borrow_mut_lamports()? -= spendable;
+            **ctx.accounts.vault.to_account_info().try_borrow_mut_lamports()? += spendable;
+        }
         let position = &mut ctx.accounts.position;
         position.collateral = 0;
         position.size = 0;
-        if remaining > 0 {
-            transfer(cpi, remaining)?;
-        }
         msg!("Liquidate market {} trader {}", market_id, position.owner);
         Ok(())
     }
@@ -276,35 +304,19 @@ pub mod falcon_perp {
     ) -> Result<()> {
         require!(order_hash != [0u8; 32], FalconError::MissingFalconIntent);
         require!(falcon_sig_hash != [0u8; 32], FalconError::MissingFalconIntent);
-        let (pos_market, pos_size, pos_collateral, pos_bump) = {
+        let (pos_market, pos_size, pos_collateral) = {
             let pos = &ctx.accounts.position;
-            (pos.market_id, pos.size, pos.collateral, pos.bump)
+            (pos.market_id, pos.size, pos.collateral)
         };
         require!(pos_market == market_id, FalconError::BadMarketId);
         require!(pos_size == 0, FalconError::PositionAlreadyOpen);
         require!(amount > 0 && amount <= pos_collateral, FalconError::BadAmount);
-        let owner_key = ctx.accounts.owner.key();
-        let market_id_bytes = [market_id];
-        let bump_bytes = [pos_bump];
-        let seeds: &[&[u8]] = &[
-            b"position",
-            &market_id_bytes,
-            owner_key.as_ref(),
-            &bump_bytes,
-        ];
-        let position_info = ctx.accounts.position.to_account_info();
-        let owner_info = ctx.accounts.owner.to_account_info();
-        let system_info = ctx.accounts.system_program.to_account_info();
-        let signer_seeds = &[seeds];
-        let cpi = CpiContext::new_with_signer(
-            system_info,
-            Transfer {
-                from: position_info,
-                to: owner_info,
-            },
-            signer_seeds,
-        );
-        transfer(cpi, amount)?;
+        // Direct lamport move, not a System Program transfer: the position
+        // account carries data, so the CPI would fail with "from must not
+        // carry data". The program can debit the position directly because
+        // it owns it; crediting the owner needs no signer.
+        **ctx.accounts.position.to_account_info().try_borrow_mut_lamports()? -= amount;
+        **ctx.accounts.owner.to_account_info().try_borrow_mut_lamports()? += amount;
         let position = &mut ctx.accounts.position;
         position.collateral -= amount;
         position.last_order_hash = order_hash;
@@ -329,6 +341,34 @@ fn vamm_price(market: &Market) -> Result<i64> {
         / market.base_reserve as i128;
     let scaled = price * market.peg_multiplier as i128 / PRICE_SCALE as i128;
     Ok(scaled as i64)
+}
+
+// Equity over notional in bps. Equity is collateral plus unrealized PnL at
+// the mark, signed by side. Using collateral alone made the ratio constant
+// for SOL-denominated markets, because the mark cancelled out, so an
+// underwater position could never liquidate.
+fn margin_ratio_bps(
+    collateral: u64,
+    size: i64,
+    entry_price: i64,
+    mark_price: i64,
+    sol_price: i64,
+) -> i128 {
+    let notional = (size.abs() as i128 * mark_price as i128) / PRICE_SCALE as i128;
+    if notional <= 0 {
+        return 10_000i128;
+    }
+    let unrealized_pnl_usd =
+        (size as i128 * (mark_price as i128 - entry_price as i128)) / PRICE_SCALE as i128;
+    let equity_usd = collateral_usd_scaled(collateral, sol_price) + unrealized_pnl_usd;
+    equity_usd * 10_000i128 / notional
+}
+
+// True when a posted mark is within 10 percent of the vAMM price.
+fn mark_in_range(vamm: i64, price: i64) -> bool {
+    let lower = vamm as i128 * 90 / 100;
+    let upper = vamm as i128 * 110 / 100;
+    price as i128 >= lower && price as i128 <= upper
 }
 
 #[derive(Accounts)]
@@ -420,6 +460,9 @@ pub struct ClosePosition<'info> {
     #[account(seeds = [b"identity".as_ref(), owner.key().as_ref()], bump = identity.bump)]
     pub identity: Account<'info, Identity>,
     pub owner: Signer<'info>,
+    #[account(mut, seeds = [b"vault".as_ref(), [market_id].as_ref()], bump)]
+    pub vault: Account<'info, Vault>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -532,6 +575,10 @@ pub enum FalconError {
     NotLiquidatable,
     #[msg("Math overflow")]
     MathOverflow,
+    #[msg("Vault does not hold enough lamports to pay this profit")]
+    VaultInsufficientFunds,
+    #[msg("Mark is more than 10 percent away from the vAMM price")]
+    MarkOutOfRange,
 }
 
 #[cfg(test)]
@@ -593,5 +640,41 @@ mod tests {
     fn max_leverage_is_10_and_maintenance_is_5_percent() {
         assert_eq!(MAX_LEVERAGE, 10);
         assert_eq!(MAINTENANCE_MARGIN_BPS, 500);
+    }
+
+    #[test]
+    fn equity_ratio_falls_with_price_for_a_long() {
+        // 10x long: 1 SOL size at $60.73 entry, 0.1 SOL collateral, SOL $60.73.
+        // At entry the ratio is 1000 bps. Down 6 percent it is below the
+        // 500 bps maintenance threshold, so the position is liquidatable.
+        // The old collateral-only check stayed at 1000 bps at every price.
+        let collateral = 100_000_000u64;
+        let size = 1_000_000i64;
+        let entry = 60_730_000i64;
+        let sol = 60_730_000i64;
+        assert_eq!(margin_ratio_bps(collateral, size, entry, entry, sol), 1000);
+        let down_6 = 57_086_200i64;
+        assert!(margin_ratio_bps(collateral, size, entry, down_6, sol) < 500);
+    }
+
+    #[test]
+    fn equity_ratio_falls_when_a_short_moves_against_it() {
+        // 10x short, same numbers. Up 6 percent the short is liquidatable.
+        let collateral = 100_000_000u64;
+        let size = -1_000_000i64;
+        let entry = 60_730_000i64;
+        let sol = 60_730_000i64;
+        assert_eq!(margin_ratio_bps(collateral, size, entry, entry, sol), 1000);
+        let up_6 = 64_373_800i64;
+        assert!(margin_ratio_bps(collateral, size, entry, up_6, sol) < 500);
+    }
+
+    #[test]
+    fn mark_bound_is_10_percent_either_way() {
+        let vamm = 60_730_000i64;
+        assert!(mark_in_range(vamm, 66_803_000));
+        assert!(mark_in_range(vamm, 54_657_000));
+        assert!(!mark_in_range(vamm, 67_500_000));
+        assert!(!mark_in_range(vamm, 54_000_000));
     }
 }

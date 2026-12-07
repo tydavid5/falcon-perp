@@ -6,9 +6,10 @@ import { PhantomWalletAdapter, SolflareWalletAdapter, CoinbaseWalletAdapter, Tru
 import { Connection, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
 import { AnchorProvider, BN, Program } from "@coral-xyz/anchor";
 import { AnimatePresence, motion } from "framer-motion";
-import { Activity, ArrowDownRight, ArrowUpRight, Wallet, Zap, BookOpen, History, ListOrdered, Info } from "lucide-react";
+import { Activity, ArrowDownRight, ArrowUpRight, Wallet, Zap, BookOpen, History, ListOrdered, Info, Share2 } from "lucide-react";
 import { FalconMark } from "./FalconMark";
 import { TradeHistory, type TradeRecord } from "./TradeHistory";
+import { drawShareCard, type ShareCardData } from "./shareCard";
 import { GlowButton, TapButton } from "./MotionButton";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { LiveChart, TIMEFRAMES, type Timeframe, type HistPoint, type CandleBar } from "./LiveChart";
@@ -134,10 +135,24 @@ function usePrices() {
     aliveRef.current = true;
     fetchHistory();
     let alive = true;
+    // One shared mark price tick for the whole app. The Positions tab, the
+    // order panel, and the demo TP/SL checks all read the same prices
+    // state, so one tick updates every open position row at once. The tick
+    // runs every 5 seconds so unrealized PnL visibly moves without a
+    // refresh. CoinGecko free tier allows roughly 10 to 30 calls a minute,
+    // so 5 seconds is 12 calls a minute, inside the limit. If a fetch
+    // fails, for example a 429, the next minute of ticks is skipped so the
+    // app backs off instead of hammering, and the last good prices stay on
+    // screen. A slow response never stacks a second request on top of it.
+    const inFlightRef = { current: false };
+    const blockedUntilRef = { current: 0 };
     const fetchPrices = async () => {
+      if (inFlightRef.current) return;
+      if (Date.now() < blockedUntilRef.current) return;
+      inFlightRef.current = true;
       try {
         const res = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=solana,bitcoin,ethereum&vs_currencies=usd&include_24hr_change=true");
-        if (!res.ok) return;
+        if (!res.ok) { blockedUntilRef.current = Date.now() + 60000; return; }
         const data = await res.json();
         if (!alive || !data.solana) return;
         const next = { SOL: data.solana.usd, BTC: data.bitcoin.usd, ETH: data.ethereum.usd };
@@ -148,10 +163,14 @@ function usePrices() {
           ETH: typeof data.ethereum.usd_24h_change === "number" ? data.ethereum.usd_24h_change : null,
         });
         setSource("CoinGecko live, Pyth feed IDs recorded onchain");
-      } catch { /* keep last prices */ }
+      } catch {
+        blockedUntilRef.current = Date.now() + 60000;
+      } finally {
+        inFlightRef.current = false;
+      }
     };
     fetchPrices();
-    const t = setInterval(fetchPrices, 30000);
+    const t = setInterval(fetchPrices, 5000);
     return () => { alive = false; aliveRef.current = false; clearInterval(t); };
   }, [fetchHistory]);
   return { prices, change24h, history, historyPts, historyPts7, historyPts30, volume24h, historyStatus, source, retryHistory: fetchHistory };
@@ -455,6 +474,7 @@ function Terminal() {
   const [registered, setRegistered] = useState(false);
   const [marketState, setMarketState] = useState<MarketState>(null);
   const [position, setPosition] = useState<PositionState>(null);
+  const [sharingPosId, setSharingPosId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [side, setSide] = useState<"long" | "short">("long");
   const [orderType, setOrderType] = useState<"market" | "limit">("market");
@@ -905,6 +925,7 @@ function Terminal() {
       ).accounts({
         market: marketPda(marketId), solMarket: marketPda(0), position: positionPda(marketId, wallet.publicKey!),
         identity: identityPda(wallet.publicKey!), owner: wallet.publicKey!,
+        vault: vaultPda(marketId), systemProgram: SystemProgram.programId,
       } as any).rpc();
     }, (sig) => { closeSig = sig; });
     if (!err && prevPos && prevPos.size !== 0) {
@@ -1185,6 +1206,59 @@ function Terminal() {
   const secsToFunding = 3600 - Math.floor((nowMs / 1000) % 3600);
   const fundingCountdown = `${String(Math.floor(secsToFunding / 60)).padStart(2, "0")}:${String(secsToFunding % 60).padStart(2, "0")}`;
 
+  // Share PnL from an open position. The card is the same one Trade
+  // History uses, drawn by src/shareCard.ts, with the position's live
+  // values: the mark and unrealized PnL are the same numbers the
+  // Positions row already shows, recomputed here from the same prices
+  // state at click time. The card says Unrealized PnL with a Mark price
+  // and OPEN POSITION, LIVE, so it is never mistaken for a closed trade.
+  const shareCard = async (id: string, data: ShareCardData) => {
+    setSharingPosId(id);
+    try {
+      await drawShareCard(data);
+    } finally {
+      setSharingPosId(null);
+    }
+  };
+  const shareDemoPosition = async (p: DemoPosition) => {
+    const m = MARKETS[p.marketId];
+    const mark = prices[m.base];
+    const pnlUsd = p.side === "long" ? p.size * (mark - p.entryPrice) : p.size * (p.entryPrice - mark);
+    await shareCard(p.id, {
+      id: p.id,
+      market: m.symbol,
+      side: p.side,
+      size: p.size,
+      entryPrice: p.entryPrice,
+      exitPrice: mark,
+      exitLabel: "Mark",
+      pnlSol: pnlUsd / (prices.SOL || 1),
+      pnlUsd,
+      pnlLabel: "Unrealized PnL",
+      leverage: p.leverage,
+      demo: true,
+      open: true,
+    });
+  };
+  const shareOnchainPosition = async () => {
+    if (!position || position.size === 0 || !posSide) return;
+    await shareCard(`onchain-${market.base}`, {
+      id: `onchain-${market.base}`,
+      market: market.symbol,
+      side: posSide,
+      size: Math.abs(position.size),
+      entryPrice: position.entryPrice,
+      exitPrice: price,
+      exitLabel: "Mark",
+      pnlSol: pnl / (prices.SOL || 1),
+      pnlUsd: pnl,
+      pnlLabel: "Unrealized PnL",
+      leverage: lev,
+      demo: false,
+      open: true,
+    });
+  };
+
   const chartPts = useMemo(() => {
     const day1 = historyPts[market.base] || [];
     if (timeframe === "1h" || timeframe === "4h") {
@@ -1451,7 +1525,13 @@ function Terminal() {
                                   <td className="py-2 pr-3 text-right font-mono">{p.sl ? fmtUsd(p.sl, m.decimals) : "none"}</td>
                                   <td className="py-2 pr-3 text-right font-mono">{p.collateralSol.toFixed(4)} SOL</td>
                                   <td className="py-2">
-                                    <TapButton onClick={() => demoClosePosition(p.id, "closed by you")} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90">Close (Demo)</TapButton>
+                                    <div className="flex items-center gap-2">
+                                      <TapButton onClick={() => shareDemoPosition(p)} className="flex items-center gap-1.5 rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-3 py-1.5 text-xs font-bold text-[#AB9FF2]">
+                                        <Share2 className="h-3.5 w-3.5" />
+                                        {sharingPosId === p.id ? "Preparing card..." : "Share PnL"}
+                                      </TapButton>
+                                      <TapButton onClick={() => demoClosePosition(p.id, "closed by you")} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90">Close (Demo)</TapButton>
+                                    </div>
                                   </td>
                                 </tr>
                               );
@@ -1510,9 +1590,15 @@ function Terminal() {
                               <td className="py-2 pr-3 text-right font-mono">{curTpSl?.sl ? fmtUsd(curTpSl.sl, market.decimals) : "none"}</td>
                               <td className="py-2 pr-3 text-right font-mono">{position.collateral.toFixed(4)} SOL</td>
                               <td className="py-2">
-                                <TapButton onClick={closeTrade} disabled={!!busy} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90 disabled:opacity-50">
-                                  {busy === `Close ${market.base} position` ? "Closing..." : "Close, Falcon signed"}
-                                </TapButton>
+                                <div className="flex items-center gap-2">
+                                  <TapButton onClick={shareOnchainPosition} className="flex items-center gap-1.5 rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-3 py-1.5 text-xs font-bold text-[#AB9FF2]">
+                                    <Share2 className="h-3.5 w-3.5" />
+                                    {sharingPosId === `onchain-${market.base}` ? "Preparing card..." : "Share PnL"}
+                                  </TapButton>
+                                  <TapButton onClick={closeTrade} disabled={!!busy} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90 disabled:opacity-50">
+                                    {busy === `Close ${market.base} position` ? "Closing..." : "Close, Falcon signed"}
+                                  </TapButton>
+                                </div>
                               </td>
                             </tr>
                           </tbody>
