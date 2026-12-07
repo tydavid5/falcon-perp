@@ -143,12 +143,12 @@ async function drawShareCard(t: TradeRecord) {
   const stats: Array<[string, string]> = [
     ["Leverage", `${t.leverage}x`],
     ["Size", `${t.size.toFixed(4)} ${t.market.split("-")[0]}`],
-    ["Entry", `$${t.entryPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}`],
-    ["Exit", `$${t.exitPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}`],
+    ["Entry", `$${t.entryPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`],
+    ["Exit", `$${t.exitPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`],
   ];
   stats.forEach((s, i) => {
     const x = i % 2 === 0 ? 72 : 576;
-    const y = i < 2 ? 920 : 1000;
+    const y = i < 2 ? 900 : 980;
     ctx.fillStyle = "#8a8f9c";
     ctx.font = "400 28px Arial, sans-serif";
     ctx.fillText(s[0], x, y - 8);
@@ -230,8 +230,8 @@ export function TradeHistory({ trades }: { trades: TradeRecord[] }) {
                       {t.side === "long" ? "Long" : "Short"}
                     </td>
                     <td className="py-2 pr-3 text-right font-mono">{t.size.toFixed(4)} {t.market.split("-")[0]}</td>
-                    <td className="py-2 pr-3 text-right font-mono">${t.entryPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}</td>
-                    <td className="py-2 pr-3 text-right font-mono">${t.exitPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}</td>
+                    <td className="py-2 pr-3 text-right font-mono">${t.entryPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                    <td className="py-2 pr-3 text-right font-mono">${t.exitPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
                     <td className={`py-2 pr-3 text-right font-mono font-bold ${pnlColor}`}>{fmtMoney(t.pnlUsd, 2)}</td>
                     <td className="py-2 font-mono text-zinc-400">{fmtTime(t.closedAt)}</td>
                   </tr>
@@ -243,8 +243,8 @@ export function TradeHistory({ trades }: { trades: TradeRecord[] }) {
                             <div><div className="text-xs text-zinc-500">Leverage</div><div className="font-mono font-semibold">{t.leverage}x</div></div>
                             <div><div className="text-xs text-zinc-500">Collateral</div><div className="font-mono font-semibold">{t.collateralSol.toFixed(4)} SOL</div></div>
                             <div><div className="text-xs text-zinc-500">Size</div><div className="font-mono font-semibold">{t.size.toFixed(4)} {t.market.split("-")[0]}</div></div>
-                            <div><div className="text-xs text-zinc-500">Entry price</div><div className="font-mono font-semibold">${t.entryPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}</div></div>
-                            <div><div className="text-xs text-zinc-500">Exit price</div><div className="font-mono font-semibold">${t.exitPrice.toLocaleString("en-US", { maximumFractionDigits: 2 })}</div></div>
+                            <div><div className="text-xs text-zinc-500">Entry price</div><div className="font-mono font-semibold">${t.entryPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div></div>
+                            <div><div className="text-xs text-zinc-500">Exit price</div><div className="font-mono font-semibold">${t.exitPrice.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div></div>
                             <div><div className="text-xs text-zinc-500">PnL, USD</div><div className={`font-mono font-semibold ${pnlColor}`}>{fmtMoney(t.pnlUsd, 2)}</div></div>
                             <div><div className="text-xs text-zinc-500">PnL, SOL</div><div className={`font-mono font-semibold ${pnlColor}`}>{fmtMoney(t.pnlSol, 4).replace("$", "")} SOL</div></div>
                             <div><div className="text-xs text-zinc-500">Opened</div><div className="font-mono">{fmtFullTime(t.openedAt)}</div></div>
