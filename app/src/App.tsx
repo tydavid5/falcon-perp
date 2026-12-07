@@ -28,6 +28,13 @@ type MarketState = {
 type PositionState = { collateral: number; size: number; entryPrice: number } | null;
 type TxState = { label: string; sig: string | null; status: "pending" | "confirmed" | "failed"; error?: string };
 
+// Demo Trading state. Everything here is local bookkeeping in this
+// browser, filled at the live CoinGecko mark price. Nothing here is an
+// onchain transaction and no demo fill ever gets an explorer link.
+type DemoPosition = { id: string; marketId: number; side: "long" | "short"; size: number; entryPrice: number; collateralSol: number; leverage: number; tp: number | null; sl: number | null; openedAt: number };
+type DemoOrder = { id: string; marketId: number; side: "long" | "short"; size: number; limitPrice: number; leverage: number; tp: number | null; sl: number | null; createdAt: number };
+type DemoState = { walletSol: number; marginSol: number; positions: DemoPosition[]; orders: DemoOrder[] };
+
 function pda(seeds: (Buffer | Uint8Array)[]): PublicKey {
   const [p] = PublicKey.findProgramAddressSync(seeds, new PublicKey(PROGRAM_ID));
   return p;
@@ -454,6 +461,12 @@ function Terminal() {
   const [bookTab, setBookTab] = useState<"book" | "trades">("book");
   const [pctSize, setPctSize] = useState(0);
   const [nowMs, setNowMs] = useState(Date.now());
+  const [mode, setMode] = useState<"demo" | "onchain">("demo");
+  const [demo, setDemo] = useState<DemoState | null>(null);
+  const demoRef = useRef<DemoState | null>(null);
+  demoRef.current = demo;
+  const pricesRef = useRef(prices);
+  pricesRef.current = prices;
   useEffect(() => { const t = setInterval(() => setNowMs(Date.now()), 1000); return () => clearInterval(t); }, []);
 
   const programErrorRef = useRef<string | null>(null);
@@ -500,6 +513,47 @@ function Terminal() {
     const t = setTimeout(() => setProgramCheckSlow(true), 10000);
     return () => clearTimeout(t);
   }, [programDeployed]);
+
+  // Demo Trading is the default while the program is undeployed. The moment
+  // the program check confirms a deploy, switch to Onchain automatically.
+  useEffect(() => {
+    if (programDeployed === true) setMode("onchain");
+  }, [programDeployed]);
+
+  // Demo state lives in localStorage per wallet address, so a reload keeps
+  // the demo positions, orders, and balances. The demo wallet balance is
+  // copied from the real devnet wallet balance the first time a wallet
+  // connects, then it only moves by demo deposits, withdrawals, and PnL.
+  useEffect(() => {
+    if (!wallet.publicKey) { setDemo(null); return; }
+    let alive = true;
+    const key = `falconperp:demo:${wallet.publicKey.toBase58()}`;
+    (async () => {
+      let chainBal = 0;
+      try { chainBal = (await connection.getBalance(wallet.publicKey!)) / LAMPORTS; } catch { /* demo starts at 0 if devnet does not answer */ }
+      if (!alive) return;
+      try {
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<DemoState>;
+          setDemo({
+            walletSol: typeof parsed.walletSol === "number" ? parsed.walletSol : chainBal,
+            marginSol: typeof parsed.marginSol === "number" ? parsed.marginSol : 0,
+            positions: Array.isArray(parsed.positions) ? parsed.positions : [],
+            orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+          });
+          return;
+        }
+      } catch { /* corrupt demo state, start fresh below */ }
+      setDemo({ walletSol: chainBal, marginSol: 0, positions: [], orders: [] });
+    })();
+    return () => { alive = false; };
+  }, [connection, wallet.publicKey]);
+
+  useEffect(() => {
+    if (!demo || !wallet.publicKey) return;
+    try { localStorage.setItem(`falconperp:demo:${wallet.publicKey.toBase58()}`, JSON.stringify(demo)); } catch { /* private mode or quota, demo still works for the session */ }
+  }, [demo, wallet.publicKey]);
 
   const refresh = useCallback(async () => {
     if (!program || !wallet.publicKey) { setLoading(false); return; }
@@ -578,6 +632,17 @@ function Terminal() {
   const deposit = async () => {
     const amount = parseFloat(depositInput);
     if (!amount || amount <= 0) { setMarginError("Enter an amount above 0 SOL first."); return; }
+    if (mode === "demo") {
+      const d = demoRef.current;
+      if (!d) { setMarginError("Connect a devnet wallet first to use Demo Trading."); return; }
+      if (amount > d.walletSol) { setMarginError(`Not enough in your demo wallet balance. You have ${d.walletSol.toFixed(4)} SOL there.`); return; }
+      setDemo((prev) => prev ? { ...prev, walletSol: prev.walletSol - amount, marginSol: prev.marginSol + amount } : prev);
+      const t = pushTx(`DEMO deposit ${amount} SOL to demo margin`);
+      updateTx(t, { status: "confirmed" });
+      setMarginError(null);
+      setNotice(`DEMO deposit: ${amount} SOL moved from your demo wallet balance to demo margin. No onchain transaction.`);
+      return;
+    }
     if (programDeployed === false) { setMarginError("Program not deployed yet. Deposit opens when the deploy lands."); return; }
     setLastMarginAction("deposit");
     setMarginError(null);
@@ -595,6 +660,39 @@ function Terminal() {
   };
 
   const openTrade = async () => {
+    if (mode === "demo") {
+      if (!wallet.publicKey) { setNotice("Connect a devnet wallet first to use Demo Trading."); return; }
+      if (reduceOnly) {
+        const pos = demoRef.current?.positions.find((p) => p.marketId === marketId);
+        if (!pos) { setNotice("Reduce Only is on and you have no open DEMO position to reduce. Turn Reduce Only off to open a new trade."); return; }
+        demoClosePosition(pos.id, "reduce only close");
+        return;
+      }
+      const size = parseFloat(sizeInput);
+      if (!size || size <= 0) { setNotice("Enter a size above 0 first."); return; }
+      const tp = parseFloat(tpInput);
+      const sl = parseFloat(slInput);
+      const tpV = Number.isFinite(tp) && tp > 0 ? tp : null;
+      const slV = Number.isFinite(sl) && sl > 0 ? sl : null;
+      if (orderType === "limit") {
+        const lp = parseFloat(limitPrice);
+        if (!lp || lp <= 0) { setNotice("Enter a limit price first."); return; }
+        const crossesNow = side === "long" ? price <= lp : price >= lp;
+        if (crossesNow) {
+          if (demoOpenPosition(side, size, price, lev, tpV, slV)) setNotice(`DEMO ${side} ${size.toFixed(4)} ${market.base} ${lev}x filled at the mark ${fmtUsd(price, market.decimals)}. No onchain transaction.`);
+          return;
+        }
+        const order: DemoOrder = { id: demoId(), marketId, side, size, limitPrice: lp, leverage: lev, tp: tpV, sl: slV, createdAt: Date.now() };
+        setDemo((prev) => prev ? { ...prev, orders: [...prev.orders, order] } : prev);
+        const t = pushTx(`DEMO limit order ${side} ${size.toFixed(4)} ${market.base} ${lev}x at ${fmtUsd(lp, market.decimals)}`);
+        updateTx(t, { status: "confirmed" });
+        setBottomTab("orders");
+        setNotice(`DEMO limit order placed, it rests in Open Orders and fills when the mark crosses ${fmtUsd(lp, market.decimals)}. No onchain transaction.`);
+        return;
+      }
+      if (demoOpenPosition(side, size, price, lev, tpV, slV)) setNotice(`DEMO ${side} ${size.toFixed(4)} ${market.base} ${lev}x filled at the mark ${fmtUsd(price, market.decimals)}. No onchain transaction.`);
+      return;
+    }
     if (programDeployed === false) { setNotice(programBlockedNotice); return; }
     if (reduceOnly) {
       if (!position || position.size === 0) { setNotice("Reduce Only is on and you have no open position to reduce. Turn Reduce Only off to open a new trade."); return; }
@@ -631,6 +729,13 @@ function Terminal() {
   };
 
   const closeTrade = async () => {
+    if (mode === "demo") {
+      const pos = demoRef.current?.positions.find((p) => p.marketId === marketId);
+      if (!pos) { setNotice("No open DEMO position in this market to close."); return; }
+      setTpSl((t) => { const n = { ...t }; delete n[marketId]; return n; });
+      demoClosePosition(pos.id, "closed by you");
+      return;
+    }
     if (programDeployed === false) { setNotice(programBlockedNotice); return; }
     const id = identity;
     if (!id || !registered) { setNotice("Register your Falcon-512 identity first."); return; }
@@ -652,6 +757,19 @@ function Terminal() {
   const withdraw = async () => {
     const amount = parseFloat(withdrawInput);
     if (!amount || amount <= 0) { setMarginError("Enter an amount above 0 SOL first."); return; }
+    if (mode === "demo") {
+      const d = demoRef.current;
+      if (!d) { setMarginError("Connect a devnet wallet first to use Demo Trading."); return; }
+      const locked = d.positions.reduce((s, p) => s + p.collateralSol, 0);
+      const free = d.marginSol - locked;
+      if (amount > free) { setMarginError(`Only ${free.toFixed(4)} SOL is free in demo margin, ${locked.toFixed(4)} SOL is locked in open DEMO positions.`); return; }
+      setDemo((prev) => prev ? { ...prev, walletSol: prev.walletSol + amount, marginSol: prev.marginSol - amount } : prev);
+      const t = pushTx(`DEMO withdraw ${amount} SOL from demo margin`);
+      updateTx(t, { status: "confirmed" });
+      setMarginError(null);
+      setNotice(`DEMO withdraw: ${amount} SOL moved back to your demo wallet balance. No onchain transaction.`);
+      return;
+    }
     if (programDeployed === false) { setMarginError("Program not deployed yet. Withdraw opens when the deploy lands."); return; }
     const id = identity;
     if (!id || !registered) { setMarginError("Register your Falcon-512 identity first."); return; }
@@ -673,6 +791,97 @@ function Terminal() {
     if (lastMarginAction === "deposit") deposit();
     else if (lastMarginAction === "withdraw") withdraw();
   };
+
+  const demoId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  // Open a DEMO position, filled at the given price, with the collateral
+  // locked in demo margin. Returns false when the trade cannot open.
+  const demoOpenPosition = (side: "long" | "short", size: number, entryPrice: number, lev: number, tp: number | null, sl: number | null, marketIdOverride?: number): boolean => {
+    const d = demoRef.current;
+    if (!d || !wallet.publicKey) { setNotice("Connect a devnet wallet first to use Demo Trading."); return false; }
+    const mid = marketIdOverride ?? marketId;
+    const m = MARKETS[mid];
+    if (d.positions.some((p) => p.marketId === mid)) { setNotice(`You already have an open DEMO position in ${m.symbol}. Close it first, Demo Trading holds one position per market.`); return false; }
+    const marginUsd = (size * entryPrice) / lev;
+    const marginSol = marginUsd / (pricesRef.current.SOL || 1);
+    if (marginSol > d.marginSol) { setNotice(`Not enough demo margin. You need ${marginSol.toFixed(4)} SOL, you have ${d.marginSol.toFixed(4)} SOL in demo margin. Deposit SOL in Demo Trading first.`); return false; }
+    const pos: DemoPosition = { id: demoId(), marketId: mid, side, size, entryPrice, collateralSol: marginSol, leverage: lev, tp, sl, openedAt: Date.now() };
+    setDemo((prev) => prev ? { ...prev, marginSol: prev.marginSol - marginSol, positions: [...prev.positions, pos] } : prev);
+    const t = pushTx(`DEMO open ${side} ${size.toFixed(4)} ${m.base} ${lev}x at ${fmtUsd(entryPrice, m.decimals)}`);
+    updateTx(t, { status: "confirmed" });
+    return true;
+  };
+
+  // Close a DEMO position at the live mark price and settle PnL back into
+  // demo margin. Liquidation returns whatever collateral is left, never
+  // less than zero. No onchain transaction, ever.
+  const demoClosePosition = (posId: string, reason: string) => {
+    const d = demoRef.current;
+    if (!d) return;
+    const pos = d.positions.find((p) => p.id === posId);
+    if (!pos) return;
+    const m = MARKETS[pos.marketId];
+    const mark = pricesRef.current[m.base];
+    const pnlUsd = pos.side === "long" ? pos.size * (mark - pos.entryPrice) : pos.size * (pos.entryPrice - mark);
+    const pnlSol = pnlUsd / (pricesRef.current.SOL || 1);
+    const returned = Math.max(0, pos.collateralSol + pnlSol);
+    setDemo((prev) => prev ? { ...prev, marginSol: prev.marginSol + returned, positions: prev.positions.filter((p) => p.id !== posId) } : prev);
+    const t = pushTx(`DEMO close ${pos.side} ${pos.size.toFixed(4)} ${m.base} at ${fmtUsd(mark, m.decimals)}, ${reason}, PnL $${pnlUsd.toFixed(2)}`);
+    updateTx(t, { status: "confirmed" });
+    setNotice(reason === "liquidated"
+      ? `DEMO position liquidated at ${fmtUsd(mark, m.decimals)}. The remaining collateral is back in your demo margin. No onchain transaction.`
+      : `DEMO position closed at ${fmtUsd(mark, m.decimals)}, PnL $${pnlUsd.toFixed(2)} settled into your demo margin. No onchain transaction.`);
+  };
+
+  // Sync the demo wallet balance with the chain, for top ups. The chain
+  // balance never falls from demo deposits, they are local bookkeeping, so
+  // only a positive difference is ever added.
+  const syncDemoWallet = async () => {
+    if (!wallet.publicKey || !demoRef.current) { setNotice("Connect a devnet wallet first to use Demo Trading."); return; }
+    try {
+      const chainBal = (await connection.getBalance(wallet.publicKey)) / LAMPORTS;
+      const d = demoRef.current;
+      const delta = chainBal - (d.walletSol + d.marginSol);
+      if (delta > 0.000001) {
+        setDemo((prev) => prev ? { ...prev, walletSol: prev.walletSol + delta } : prev);
+        setNotice(`Demo wallet balance synced from chain, added ${delta.toFixed(4)} SOL from a top up. No onchain transaction.`);
+      } else {
+        setNotice("Demo wallet balance already matches the chain, nothing to sync.");
+      }
+    } catch { setNotice("Could not reach devnet to sync the wallet balance."); }
+  };
+
+  // On every price poll in Demo Trading, fill resting limit orders whose
+  // limit the mark has crossed, and close positions whose Take Profit,
+  // Stop Loss, or liquidation price the mark has crossed.
+  useEffect(() => {
+    if (mode !== "demo" || !demo) return;
+    const d = demoRef.current;
+    if (!d) return;
+    for (const o of d.orders) {
+      const m = MARKETS[o.marketId];
+      const mark = pricesRef.current[m.base];
+      const crosses = o.side === "long" ? mark <= o.limitPrice : mark >= o.limitPrice;
+      if (!crosses) continue;
+      const ok = demoOpenPosition(o.side, o.size, mark, o.leverage, o.tp, o.sl, o.marketId);
+      // Only remove the order when the fill actually opened a position.
+      // If the fill was blocked, for example a position is already open in
+      // that market or demo margin is short, the order stays resting and
+      // retries on the next price poll instead of silently vanishing.
+      if (!ok) continue;
+      setDemo((prev) => prev ? { ...prev, orders: prev.orders.filter((x) => x.id !== o.id) } : prev);
+      setNotice(`DEMO limit order filled: ${o.side} ${o.size.toFixed(4)} ${m.base} at ${fmtUsd(mark, m.decimals)}. No onchain transaction.`);
+    }
+    for (const p of d.positions) {
+      const m = MARKETS[p.marketId];
+      const mark = pricesRef.current[m.base];
+      const liq = liqPrice(p.entryPrice, p.leverage, p.side === "long");
+      if ((p.side === "long" && mark <= liq) || (p.side === "short" && mark >= liq)) { demoClosePosition(p.id, "liquidated"); continue; }
+      if (p.tp !== null && ((p.side === "long" && mark >= p.tp) || (p.side === "short" && mark <= p.tp))) { demoClosePosition(p.id, "take profit hit"); continue; }
+      if (p.sl !== null && ((p.side === "long" && mark <= p.sl) || (p.side === "short" && mark >= p.sl))) { demoClosePosition(p.id, "stop loss hit"); continue; }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prices, mode, demo]);
 
   const runDrill = async () => {
     if (!wallet.publicKey) { setDrillResult("Connect a wallet first."); return; }
@@ -737,7 +946,9 @@ function Terminal() {
   const posSide = position && position.size !== 0 ? (position.size > 0 ? "long" : "short") : null;
   const posMargin = position && position.size !== 0 ? (Math.abs(position.size) * position.entryPrice) / lev : 0;
   const curTpSl = tpSl[marketId];
-  const availMarginUsd = (position?.collateral || 0) * prices.SOL;
+  const demoLockedSol = demo ? demo.positions.reduce((s, p) => s + p.collateralSol, 0) : 0;
+  const demoFreeMarginUsd = mode === "demo" ? Math.max(0, (demo?.marginSol || 0) - demoLockedSol) * prices.SOL : 0;
+  const availMarginUsd = mode === "demo" ? demoFreeMarginUsd : (position?.collateral || 0) * prices.SOL;
   const secsToFunding = 3600 - Math.floor((nowMs / 1000) % 3600);
   const fundingCountdown = `${String(Math.floor(secsToFunding / 60)).padStart(2, "0")}:${String(secsToFunding % 60).padStart(2, "0")}`;
 
@@ -834,6 +1045,11 @@ function Terminal() {
             })}
           </nav>
           <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 items-center rounded-md bg-[#0d1117] p-0.5" title="Demo Trading fills at the live mark price with local bookkeeping, no onchain transactions. Onchain mode uses the deployed program.">
+              {(["demo", "onchain"] as const).map((m) => (
+                <button key={m} onClick={() => setMode(m)} className={`rounded px-2 py-1 text-[11px] font-bold ${mode === m ? "bg-[#AB9FF2] text-black" : "text-zinc-400 hover:text-zinc-200"}`}>{m === "demo" ? "Demo Trading" : "Onchain"}</button>
+              ))}
+            </div>
             <button
               onClick={() => { setBottomTab("quantum"); document.getElementById("bottom-tabs")?.scrollIntoView({ behavior: "smooth" }); }}
               title={registered ? "Falcon-512 identity registered onchain. Tap for details." : "Falcon-512 not registered: no Falcon-512 keypair has been created in this browser and registered onchain yet. Tap for details."}
@@ -848,6 +1064,12 @@ function Terminal() {
           <span className="font-semibold text-zinc-400">Why quantum safe: </span>{PROBLEM}
         </div>
       </header>
+
+      {mode === "demo" && (
+        <div className="border-b border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-3 py-2 text-xs text-[#d6ccff]">
+          <span className="font-bold">DEMO TRADING.</span> Simulated fills at the live CoinGecko mark price, no onchain transactions, no real money. Your devnet wallet balance is copied into local demo bookkeeping, positions and orders are stored in this browser. Switch to Onchain in the top bar once the program deploys.
+        </div>
+      )}
 
       {notice && (
         <div className="border-b border-amber-400/40 bg-amber-400/10 px-3 py-2 text-sm text-amber-200">
@@ -933,8 +1155,67 @@ function Terminal() {
             <div className="p-3">
               {bottomTab === "positions" && (
                 <div>
-                  <div className="mb-2 flex items-center gap-2 text-xs font-bold"><Activity className="h-3.5 w-3.5 text-[#AB9FF2]" /> Position, {market.symbol}</div>
-                  {loading ? (
+                  <div className="mb-2 flex items-center gap-2 text-xs font-bold"><Activity className="h-3.5 w-3.5 text-[#AB9FF2]" /> {mode === "demo" ? "DEMO Positions, all markets" : `Position, ${market.symbol}`}</div>
+                  {mode === "demo" ? (
+                    !wallet.publicKey ? (
+                      <div>
+                        <p className="text-sm font-semibold text-zinc-200">No open DEMO positions yet.</p>
+                        <p className="mt-1 text-sm text-zinc-400">Connect a devnet wallet to start Demo Trading. Your devnet SOL balance becomes your demo wallet balance.</p>
+                      </div>
+                    ) : !demo || demo.positions.length === 0 ? (
+                      <div>
+                        <p className="text-sm font-semibold text-zinc-200">No open DEMO positions yet.</p>
+                        <p className="mt-1 text-sm text-zinc-400">Deposit SOL into demo margin, then open your first DEMO trade. Demo fills use the live mark price, no onchain transaction.</p>
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full min-w-[820px] text-left text-sm">
+                          <thead>
+                            <tr className="text-xs text-zinc-500">
+                              <th className="py-1 pr-3 font-medium">Market</th>
+                              <th className="py-1 pr-3 font-medium">Side</th>
+                              <th className="py-1 pr-3 text-right font-medium">Size</th>
+                              <th className="py-1 pr-3 text-right font-medium">Entry price</th>
+                              <th className="py-1 pr-3 text-right font-medium">Mark price</th>
+                              <th className="py-1 pr-3 text-right font-medium">Unrealized PnL</th>
+                              <th className="py-1 pr-3 text-right font-medium">Liquidation</th>
+                              <th className="py-1 pr-3 text-right font-medium">Margin</th>
+                              <th className="py-1 pr-3 text-right font-medium">Take Profit</th>
+                              <th className="py-1 pr-3 text-right font-medium">Stop Loss</th>
+                              <th className="py-1 pr-3 text-right font-medium">Collateral</th>
+                              <th className="py-1 font-medium"></th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {demo.positions.map((p) => {
+                              const m = MARKETS[p.marketId];
+                              const mark = prices[m.base];
+                              const pnlUsd = p.side === "long" ? p.size * (mark - p.entryPrice) : p.size * (p.entryPrice - mark);
+                              const liqP = liqPrice(p.entryPrice, p.leverage, p.side === "long");
+                              return (
+                                <tr key={p.id} className="border-t border-[#1c2330] transition-colors hover:bg-white/[0.03]">
+                                  <td className="py-2 pr-3 font-semibold">{m.symbol} <span className="ml-1 rounded bg-[#AB9FF2]/20 px-1 py-0.5 text-[10px] font-bold text-[#AB9FF2]">DEMO</span></td>
+                                  <td className={`py-2 pr-3 font-mono font-bold ${p.side === "long" ? "text-[#00c896]" : "text-[#f6465d]"}`}>{p.side === "long" ? "Long" : "Short"}</td>
+                                  <td className="py-2 pr-3 text-right font-mono">{p.size.toFixed(4)} {m.base}</td>
+                                  <td className="py-2 pr-3 text-right font-mono">{fmtUsd(p.entryPrice, m.decimals)}</td>
+                                  <td className="py-2 pr-3 text-right font-mono">{fmtUsd(mark, m.decimals)}</td>
+                                  <td className={`py-2 pr-3 text-right font-mono ${pnlUsd >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>${pnlUsd.toFixed(2)}</td>
+                                  <td className="py-2 pr-3 text-right font-mono">{fmtUsd(liqP, m.decimals)}</td>
+                                  <td className="py-2 pr-3 text-right font-mono">${(p.collateralSol * prices.SOL).toFixed(2)}</td>
+                                  <td className="py-2 pr-3 text-right font-mono">{p.tp ? fmtUsd(p.tp, m.decimals) : "none"}</td>
+                                  <td className="py-2 pr-3 text-right font-mono">{p.sl ? fmtUsd(p.sl, m.decimals) : "none"}</td>
+                                  <td className="py-2 pr-3 text-right font-mono">{p.collateralSol.toFixed(4)} SOL</td>
+                                  <td className="py-2">
+                                    <button onClick={() => demoClosePosition(p.id, "closed by you")} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90">Close (Demo)</button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )
+                  ) : loading ? (
                     <p className="text-sm text-zinc-400">Loading your position from devnet...</p>
                   ) : !wallet.publicKey ? (
                     <div>
@@ -994,8 +1275,31 @@ function Terminal() {
               )}
               {bottomTab === "orders" && (
                 <div>
-                  <p className="text-sm font-semibold text-zinc-200">No open orders.</p>
-                  <p className="mt-1 text-sm text-zinc-400">FalconPerp is a vAMM, orders fill immediately at the mark price, so there is no resting order book and no open orders to list. Limit orders are checked in the browser and either fill at the mark or are blocked, they never rest.</p>
+                  {mode === "demo" ? (
+                    demo && demo.orders.length > 0 ? (
+                      <div>
+                        <p className="mb-2 text-xs font-bold text-[#AB9FF2]">DEMO open orders, filled when the mark crosses the limit price on the next price poll. No onchain transactions.</p>
+                        <ul className="space-y-2 text-sm">
+                          {demo.orders.map((o) => (
+                            <li key={o.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white/5 p-2">
+                              <span><span className="font-bold text-[#AB9FF2]">DEMO</span> {o.side === "long" ? "Buy Long" : "Sell Short"} {o.size.toFixed(4)} {MARKETS[o.marketId].base} {o.leverage}x at {fmtUsd(o.limitPrice, MARKETS[o.marketId].decimals)}, mark now {fmtUsd(prices[MARKETS[o.marketId].base], MARKETS[o.marketId].decimals)}</span>
+                              <button onClick={() => { setDemo((prev) => prev ? { ...prev, orders: prev.orders.filter((x) => x.id !== o.id) } : prev); setNotice("DEMO limit order cancelled. No onchain transaction."); }} className="rounded-md border border-[#1c2330] bg-white/5 px-3 py-1.5 text-xs font-semibold">Cancel</button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : (
+                      <div>
+                        <p className="text-sm font-semibold text-zinc-200">No open DEMO orders.</p>
+                        <p className="mt-1 text-sm text-zinc-400">Place a limit order in Demo Trading and it will rest here until the mark price crosses your limit, then it fills at the mark.</p>
+                      </div>
+                    )
+                  ) : (
+                    <div>
+                      <p className="text-sm font-semibold text-zinc-200">No open orders.</p>
+                      <p className="mt-1 text-sm text-zinc-400">FalconPerp is a vAMM, orders fill immediately at the mark price, so there is no resting order book and no open orders to list. Limit orders are checked in the browser and either fill at the mark or are blocked, they never rest.</p>
+                    </div>
+                  )}
                 </div>
               )}
               {bottomTab === "history" && (
@@ -1012,6 +1316,7 @@ function Terminal() {
                         <li key={i} className="rounded-md bg-white/5 p-2">
                           <div className="flex justify-between gap-2"><span>{t.label}</span><span className={t.status === "confirmed" ? "text-[#00c896]" : t.status === "failed" ? "text-[#f6465d]" : "text-amber-300"}>{t.status}</span></div>
                           {t.sig && <a className="font-mono text-xs text-[#AB9FF2] underline" href={`https://explorer.solana.com/tx/${t.sig}?cluster=devnet`} target="_blank" rel="noreferrer">{t.sig.slice(0, 24)}...</a>}
+                          {t.label.startsWith("DEMO") && <div className="text-xs text-[#AB9FF2]">Demo entry, no onchain transaction, no explorer link.</div>}
                           {t.error && <div className="text-xs text-red-300">{t.error}</div>}
                         </li>
                       ))}
@@ -1093,7 +1398,7 @@ function Terminal() {
                   <label className="text-[11px] text-zinc-500">Limit price, USD</label>
                   <input type="number" value={limitPrice} onChange={(e) => setLimitPrice(e.target.value)} placeholder={price.toFixed(market.decimals)}
                     className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 min-h-[44px] font-mono text-sm outline-none focus:border-[#AB9FF2]" />
-                  <p className="mt-1 text-[11px] text-zinc-600">Limit is checked in the browser before the order is sent. The vAMM fills at mark price, so a limit outside the mark blocks the order instead of resting it.</p>
+                  <p className="mt-1 text-[11px] text-zinc-600">{mode === "demo" ? "In Demo Trading a limit order rests in Open Orders and fills when the mark crosses your limit price on the next price poll." : "Limit is checked in the browser before the order is sent. The vAMM fills at mark price, so a limit outside the mark blocks the order instead of resting it."}</p>
                 </div>
               )}
               <div className="space-y-2">
@@ -1115,7 +1420,7 @@ function Terminal() {
                 </div>
                 <input type="range" min={0} max={100} value={pctSize} disabled={availMarginUsd <= 0}
                   onChange={(e) => onPctSize(parseInt(e.target.value))} className="h-8 w-full cursor-pointer accent-[#AB9FF2] disabled:opacity-40" />
-                <p className="text-[11px] text-zinc-600">{availMarginUsd > 0 ? "Sized from your deposited collateral in SOL, valued at the SOL mark price, times leverage." : "Deposit collateral first to size by percentage."}</p>
+                <p className="text-[11px] text-zinc-600">{availMarginUsd > 0 ? mode === "demo" ? "Sized from your free demo margin, valued at the SOL mark price, times leverage." : "Sized from your deposited collateral in SOL, valued at the SOL mark price, times leverage." : mode === "demo" ? "Deposit SOL into demo margin first to size by percentage." : "Deposit collateral first to size by percentage."}</p>
               </div>
               <div className="mt-3 flex items-center justify-between">
                 <span className="rounded border border-[#1c2330] bg-white/5 px-2 py-0.5 text-[11px] font-bold text-zinc-300">Isolated margin</span>
@@ -1137,7 +1442,7 @@ function Terminal() {
                     className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 min-h-[44px] font-mono text-sm outline-none focus:border-[#AB9FF2]" />
                 </div>
               </div>
-              <p className="mt-1 text-[11px] text-zinc-600">Take Profit and Stop Loss are stored with your position and shown in Positions. They do not trigger onchain in this build, the program has no resting orders, so close the position yourself when the level hits.</p>
+              <p className="mt-1 text-[11px] text-zinc-600">{mode === "demo" ? "In Demo Trading, Take Profit and Stop Loss close your DEMO position automatically when the mark crosses them on the next price poll." : "Take Profit and Stop Loss are stored with your position and shown in Positions. They do not trigger onchain in this build, the program has no resting orders, so close the position yourself when the level hits."}</p>
               <div className="mt-3">
                 <div className="mb-1 flex justify-between text-[11px] text-zinc-500"><span>Leverage</span><span className="font-mono text-zinc-300">{lev}x, max 10x</span></div>
                 <input type="range" min={1} max={10} value={lev} onChange={(e) => setLev(parseInt(e.target.value))} className="h-8 w-full cursor-pointer accent-[#AB9FF2]" />
@@ -1151,16 +1456,17 @@ function Terminal() {
                 <div className="flex justify-between"><span className="text-zinc-500">Notional</span><span className="font-mono">${notional.toFixed(2)}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-500">Margin needed</span><span className="font-mono">${margin.toFixed(2)}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-500">Liquidation price</span><span className="font-mono">${liq.toFixed(2)}</span></div>
-                <div className="flex justify-between"><span className="text-zinc-500">Your collateral</span><span className="font-mono">{position ? position.collateral.toFixed(4) : "0"} SOL</span></div>
+                <div className="flex justify-between"><span className="text-zinc-500">{mode === "demo" ? "Demo margin" : "Your collateral"}</span><span className="font-mono">{mode === "demo" ? `${(demo?.marginSol || 0).toFixed(4)} SOL` : `${position ? position.collateral.toFixed(4) : "0"} SOL`}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-500">Long open</span><span className="font-mono" title="Reads from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending.">{marketState ? `${marketState.totalLong.toFixed(4)} ${market.base}` : "-"}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-500">Short open</span><span className="font-mono" title="Reads from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending.">{marketState ? `${marketState.totalShort.toFixed(4)} ${market.base}` : "-"}</span></div>
               </div>
               <motion.button whileTap={{ scale: 0.98 }} onClick={openTrade} disabled={!!busy || !wallet.publicKey}
                 className={`mt-3 w-full rounded-md py-3 text-sm font-bold disabled:opacity-50 ${side === "long" ? "bg-[#AB9FF2] text-black" : "bg-[#f6465d] text-white"}`}>
-                {busy ? "Confirming onchain..." : wallet.publicKey ? reduceOnly ? "Close position, Reduce Only, Falcon signed" : `Place Order, ${side === "long" ? "Buy Long" : "Sell Short"}, Falcon signed` : "Connect wallet to trade"}
+                {busy ? (mode === "demo" ? "Placing demo order..." : "Confirming onchain...") : wallet.publicKey ? mode === "demo" ? reduceOnly ? "Close DEMO position, Reduce Only" : `Place Order (Demo), ${side === "long" ? "Buy Long" : "Sell Short"}` : reduceOnly ? "Close position, Reduce Only, Falcon signed" : `Place Order, ${side === "long" ? "Buy Long" : "Sell Short"}, Falcon signed` : "Connect wallet to trade"}
               </motion.button>
-              <p className="mt-1.5 text-[11px] text-zinc-600">Every order is signed twice, Ed25519 for the transaction and Falcon-512 for the order intent.</p>
-              {programDeployed === false && <p className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">Onchain trading is paused until the program deploys on devnet. The order panel, chart, leverage, and Falcon signing all work now, and placing an order will say so instead of failing silently.</p>}
+              <p className="mt-1.5 text-[11px] text-zinc-600">{mode === "demo" ? "Demo Trading: fills at the live mark price, no onchain transaction, no Falcon signature needed." : "Every order is signed twice, Ed25519 for the transaction and Falcon-512 for the order intent."}</p>
+              {mode === "demo" && <p className="mt-1.5 rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-2 py-1.5 text-[11px] text-[#d6ccff]">Demo Trading is on. Deposit SOL into demo margin, then trade. Positions, orders, and PnL are local bookkeeping, they settle in demo margin, not onchain.</p>}
+              {mode === "onchain" && programDeployed === false && <p className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">Onchain trading is paused until the program deploys on devnet. The order panel, chart, leverage, and Falcon signing all work now, and placing an order will say so instead of failing silently.</p>}
             </section>
 
             <section className="border-b border-[#1c2330] p-3">
@@ -1202,7 +1508,7 @@ function Terminal() {
               <>
               <h3 className="mb-1 text-xs font-bold text-zinc-400">Recent trades, this session</h3>
               {txs.length === 0 ? (
-                <p className="text-xs text-zinc-600">No trades yet this session. Your filled orders will list here with devnet explorer links.</p>
+                <p className="text-xs text-zinc-600">{mode === "demo" ? "No trades yet this session. Your DEMO fills will list here, with no explorer link, because demo fills are local bookkeeping, not onchain transactions." : "No trades yet this session. Your filled orders will list here with devnet explorer links."}</p>
               ) : (
                 <ul className="space-y-1 text-xs">
                   {txs.map((t, i) => (
@@ -1219,30 +1525,42 @@ function Terminal() {
 
             <section className="p-3">
               <h2 className="mb-2 flex items-center gap-1.5 text-xs font-bold"><Wallet className="h-3.5 w-3.5 text-[#AB9FF2]" /> Margin, {market.symbol}</h2>
-              {programDeployed === false && (
+              {mode === "demo" && demo && (
+                <div className="mb-2 rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/5 px-2 py-2 text-[11px] leading-snug text-zinc-200">
+                  <div className="flex justify-between"><span>DEMO wallet balance</span><span className="font-mono">{demo.walletSol.toFixed(4)} SOL</span></div>
+                  <div className="flex justify-between"><span>DEMO margin balance</span><span className="font-mono">{demo.marginSol.toFixed(4)} SOL</span></div>
+                  <div className="flex justify-between"><span>Locked in DEMO positions</span><span className="font-mono">{demoLockedSol.toFixed(4)} SOL</span></div>
+                  <button onClick={syncDemoWallet} className="mt-1 text-[#AB9FF2] underline">Sync wallet balance from chain</button>
+                  <div className="mt-1 text-zinc-500">Local bookkeeping only, copied from your devnet wallet balance when you connected. Deposit and withdraw move SOL between these two balances, no onchain transaction.</div>
+                </div>
+              )}
+              {mode === "demo" && !demo && wallet.publicKey && (
+                <div className="mb-2 rounded-md border border-[#1c2330] bg-white/5 px-2 py-2 text-[11px] leading-snug text-zinc-400">Loading your demo balances from devnet...</div>
+              )}
+              {mode === "onchain" && programDeployed === false && (
                 <div className="mb-2 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-2 text-[11px] leading-snug text-amber-200">
                   Program status: not deployed on devnet yet. Deposit and withdraw open when the deploy lands. Deploy wallet balance: {deployBalance !== null ? `${deployBalance.toFixed(2)} SOL` : "loading..."}
                 </div>
               )}
-              {programDeployed === true && (
+              {mode === "onchain" && programDeployed === true && (
                 <div className="mb-2 rounded-md border border-[#00c896]/40 bg-[#00c896]/10 px-2 py-2 text-[11px] leading-snug text-emerald-200">
                   Program status: deployed on devnet, markets live.
                 </div>
               )}
-              {programDeployed === null && (
+              {mode === "onchain" && programDeployed === null && (
                 <div className="mb-2 rounded-md border border-[#1c2330] bg-white/5 px-2 py-2 text-[11px] leading-snug text-zinc-400">
                   {programCheckSlow ? "Program status: could not reach devnet to confirm it. Deposit and withdraw will show the real error if you try them." : "Program status: checking devnet..."}
                 </div>
               )}
-              <label className="text-[11px] text-zinc-500">Deposit SOL collateral</label>
+              <label className="text-[11px] text-zinc-500">Deposit SOL collateral{mode === "demo" ? " (Demo)" : ""}</label>
               <div className="mb-2 flex gap-2">
                 <input type="number" value={depositInput} onChange={(e) => setDepositInput(e.target.value)} className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 min-h-[44px] font-mono text-sm outline-none focus:border-[#AB9FF2]" />
-                <button onClick={deposit} disabled={!!busy || !wallet.publicKey || programDeployed === false} className="shrink-0 min-h-[44px] rounded-md bg-[#AB9FF2] px-4 text-sm font-bold text-black disabled:opacity-50">{busy ? "Pending..." : programDeployed === false ? "Deposit, not deployed" : "Deposit"}</button>
+                <button onClick={deposit} disabled={!!busy || !wallet.publicKey || (mode === "onchain" && programDeployed === false)} className="shrink-0 min-h-[44px] rounded-md bg-[#AB9FF2] px-4 text-sm font-bold text-black disabled:opacity-50">{busy ? "Pending..." : mode === "demo" ? "Deposit (Demo)" : programDeployed === false ? "Deposit, not deployed" : "Deposit"}</button>
               </div>
-              <label className="text-[11px] text-zinc-500">Withdraw SOL, needs Falcon signature</label>
+              <label className="text-[11px] text-zinc-500">Withdraw SOL{mode === "demo" ? " (Demo)" : ", needs Falcon signature"}</label>
               <div className="flex gap-2">
                 <input type="number" value={withdrawInput} onChange={(e) => setWithdrawInput(e.target.value)} className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 min-h-[44px] font-mono text-sm outline-none focus:border-[#AB9FF2]" />
-                <button onClick={withdraw} disabled={!!busy || !wallet.publicKey || programDeployed === false} className="shrink-0 min-h-[44px] rounded-md border border-[#1c2330] bg-white/5 px-4 text-sm font-semibold disabled:opacity-50">{busy ? "Pending..." : programDeployed === false ? "Withdraw, not deployed" : "Withdraw"}</button>
+                <button onClick={withdraw} disabled={!!busy || !wallet.publicKey || (mode === "onchain" && programDeployed === false)} className="shrink-0 min-h-[44px] rounded-md border border-[#1c2330] bg-white/5 px-4 text-sm font-semibold disabled:opacity-50">{busy ? "Pending..." : mode === "demo" ? "Withdraw (Demo)" : programDeployed === false ? "Withdraw, not deployed" : "Withdraw"}</button>
               </div>
               {!wallet.publicKey && (
                 <p className="mt-2 text-[11px] text-zinc-500">Connect a devnet wallet first, then deposit and withdraw unlock.</p>
@@ -1254,7 +1572,7 @@ function Terminal() {
                   <button className="underline" onClick={() => setMarginError(null)}>Dismiss</button>
                 </div>
               )}
-              <p className="mt-2 text-[11px] text-zinc-600">Withdrawals need a Falcon signed intent. In Quantum Safe Mode an Ed25519 only withdrawal is rejected onchain.</p>
+              <p className="mt-2 text-[11px] text-zinc-600">{mode === "demo" ? "Demo withdraw needs no Falcon signature, it is local bookkeeping. Onchain withdrawals need a Falcon signed intent, and in Quantum Safe Mode an Ed25519 only withdrawal is rejected onchain." : "Withdrawals need a Falcon signed intent. In Quantum Safe Mode an Ed25519 only withdrawal is rejected onchain."}</p>
               <p className="mt-2 text-[11px] text-zinc-600">Program {shortHex(PROGRAM_ID, 12)}, devnet. Markets are PDAs, one program, three markets.</p>
             </section>
           </aside>
