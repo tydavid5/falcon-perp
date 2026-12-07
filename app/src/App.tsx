@@ -1,3 +1,4 @@
+import { Buffer } from "buffer";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConnectionProvider, WalletProvider, useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { WalletModalProvider, WalletMultiButton } from "@solana/wallet-adapter-react-ui";
@@ -7,6 +8,7 @@ import { AnchorProvider, BN, Program } from "@coral-xyz/anchor";
 import { AnimatePresence, motion } from "framer-motion";
 import { Activity, ArrowDownRight, ArrowUpRight, Wallet, Zap, BookOpen, History, ListOrdered } from "lucide-react";
 import { FalconMark } from "./FalconMark";
+import { TradeHistory, type TradeRecord } from "./TradeHistory";
 import { GlowButton, TapButton } from "./MotionButton";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { LiveChart, TIMEFRAMES, type Timeframe, type HistPoint, type CandleBar } from "./LiveChart";
@@ -27,7 +29,7 @@ type MarketState = {
   marketId: number; symbol: string; markPrice: number; fundingRateBps: number;
   totalLong: number; totalShort: number; baseReserve: string; quoteReserve: string;
 } | null;
-type PositionState = { collateral: number; size: number; entryPrice: number } | null;
+type PositionState = { collateral: number; size: number; entryPrice: number; openedAt: number } | null;
 type TxState = { label: string; sig: string | null; status: "pending" | "confirmed" | "failed"; error?: string };
 
 // Demo Trading state. Everything here is local bookkeeping in this
@@ -463,6 +465,26 @@ function Terminal() {
   const [depositInput, setDepositInput] = useState("0.5");
   const [withdrawInput, setWithdrawInput] = useState("0.1");
   const [txs, setTxs] = useState<TxState[]>([]);
+  // Closed trades, per wallet, persisted so a reload keeps history. A
+  // trade is recorded when a position closes, demo or onchain, with PnL
+  // computed from entry, exit, size, and side. Demo trades never get a
+  // signature or an explorer link.
+  const [trades, setTrades] = useState<TradeRecord[]>([]);
+  const tradesLoadedRef = useRef(false);
+  useEffect(() => {
+    tradesLoadedRef.current = false;
+    if (!wallet.publicKey) { setTrades([]); tradesLoadedRef.current = true; return; }
+    try {
+      const raw = localStorage.getItem(`falconperp:trades:${wallet.publicKey.toBase58()}`);
+      setTrades(raw ? (JSON.parse(raw) as TradeRecord[]) : []);
+    } catch { setTrades([]); }
+    tradesLoadedRef.current = true;
+  }, [wallet.publicKey]);
+  useEffect(() => {
+    if (!wallet.publicKey || !tradesLoadedRef.current) return;
+    try { localStorage.setItem(`falconperp:trades:${wallet.publicKey.toBase58()}`, JSON.stringify(trades.slice(0, 50))); } catch { /* history is a nice to have */ }
+  }, [trades, wallet.publicKey]);
+  const recordTrade = (t: TradeRecord) => setTrades((prev) => [t, ...prev].slice(0, 50));
   const [busy, setBusy] = useState<string | null>(null);
   const [lastIntent, setLastIntent] = useState<SignedIntent | null>(null);
   const [verifyResult, setVerifyResult] = useState<string | null>(null);
@@ -479,6 +501,7 @@ function Terminal() {
   const [programCheckSlow, setProgramCheckSlow] = useState(false);
   const [deployBalance, setDeployBalance] = useState<number | null>(null);
   const [marginError, setMarginError] = useState<string | null>(null);
+  const [registerError, setRegisterError] = useState<string | null>(null);
   const [lastMarginAction, setLastMarginAction] = useState<"deposit" | "withdraw" | null>(null);
   // Inline hints live right next to the button that was tapped, for taps
   // that cannot respond. Each one clears itself after 8 seconds.
@@ -499,7 +522,7 @@ function Terminal() {
   const [reduceOnly, setReduceOnly] = useState(false);
   const [tpInput, setTpInput] = useState("");
   const [slInput, setSlInput] = useState("");
-  const [tpSl, setTpSl] = useState<Record<number, { tp: number | null; sl: number | null; side: "long" | "short" }>>({});
+  const [tpSl, setTpSl] = useState<Record<number, { tp: number | null; sl: number | null; side: "long" | "short"; lev: number }>>({});
   const [bookTab, setBookTab] = useState<"book" | "trades">("book");
   const [pctSize, setPctSize] = useState(0);
   const [nowMs, setNowMs] = useState(Date.now());
@@ -581,6 +604,11 @@ function Terminal() {
     return () => clearTimeout(t);
   }, [marginError]);
   useEffect(() => {
+    if (!registerError) return;
+    const t = setTimeout(() => { document.querySelector('[data-hint="register-error"]')?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, 60);
+    return () => clearTimeout(t);
+  }, [registerError]);
+  useEffect(() => {
     if (!drillResult) return;
     const t = setTimeout(() => { document.querySelector("[data-drill-result]")?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, 60);
     return () => clearTimeout(t);
@@ -644,9 +672,9 @@ function Terminal() {
       } catch { setMarketState(null); }
       try {
         const p = await (program.account as never as Record<string, { fetch: (a: PublicKey) => Promise<never> }>).position.fetch(positionPda(marketId, wallet.publicKey));
-        const pp = p as unknown as { collateral: { toNumber: () => number }; size: { toNumber: () => number }; entryPrice: { toNumber: () => number } };
-        setPosition({ collateral: pp.collateral.toNumber() / LAMPORTS, size: pp.size.toNumber() / 1e6, entryPrice: pp.entryPrice.toNumber() / 1e6 });
-      } catch { setPosition({ collateral: 0, size: 0, entryPrice: 0 }); }
+        const pp = p as unknown as { collateral: { toNumber: () => number }; size: { toNumber: () => number }; entryPrice: { toNumber: () => number }; openedAt: { toNumber: () => number } };
+        setPosition({ collateral: pp.collateral.toNumber() / LAMPORTS, size: pp.size.toNumber() / 1e6, entryPrice: pp.entryPrice.toNumber() / 1e6, openedAt: pp.openedAt.toNumber() * 1000 });
+      } catch { setPosition({ collateral: 0, size: 0, entryPrice: 0, openedAt: 0 }); }
       try {
         await (program.account as never as Record<string, { fetch: (a: PublicKey) => Promise<never> }>).identity.fetch(identityPda(wallet.publicKey));
         setRegistered(true);
@@ -663,26 +691,29 @@ function Terminal() {
   };
   const updateTx = (t: TxState, patch: Partial<TxState>) => setTxs((x) => x.map((y) => (y === t ? { ...y, ...patch } : y)));
 
-  const withProgram = async (label: string, fn: (prog: Program) => Promise<string>) => {
-    if (!program || !wallet.publicKey) { setNotice(!wallet.publicKey ? "Connect a devnet wallet first." : "The onchain program is not deployed yet, so this cannot complete onchain right now."); return; }
+  const withProgram = async (label: string, fn: (prog: Program) => Promise<string>, onSig?: (sig: string) => void): Promise<string | null> => {
+    if (!program || !wallet.publicKey) { const m = !wallet.publicKey ? "Connect a devnet wallet first." : "The onchain program is not deployed yet, so this cannot complete onchain right now."; setNotice(m); return m; }
     if (programDeployed === false) {
       const msg = "The onchain program is not deployed yet, so this cannot complete onchain right now.";
       setNotice(msg);
       if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(msg);
-      return;
+      return msg;
     }
     setBusy(label);
     const t = pushTx(label);
     try {
       const sig = await fn(program);
       updateTx(t, { sig, status: "confirmed" });
+      if (onSig) onSig(sig);
       if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(null);
       await refresh();
+      return null;
     } catch (e) {
       const msg = e instanceof Error ? e.message.slice(0, 200) : "Transaction failed.";
       updateTx(t, { status: "failed", error: msg });
       setNotice(msg);
       if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(msg);
+      return msg;
     } finally { setBusy(null); }
   };
 
@@ -703,15 +734,21 @@ function Terminal() {
       // labelled DEMO everywhere it shows.
       setDemoRegistered(true);
       try { localStorage.setItem(`falconperp:demo-identity:${wallet.publicKey.toBase58()}`, "1"); } catch { /* demo registration still works for the session */ }
-      setNotice(`DEMO Falcon-512 identity registered locally: ${shortHex(toHex(id.publicKey), 16)}, 897 byte pubkey, created in this browser. Onchain registration happens once the program deploys. No onchain transaction, no explorer link.`);
+      setNotice(`DEMO Falcon-512 identity registered locally: ${shortHex(toHex(id.publicKey), 16)}, 897 byte pubkey, created in this browser. Switch to Onchain above to register onchain. No onchain transaction, no explorer link.`);
       return;
     }
     if (programDeployed === false) { showHint("register", "Program not deployed yet, registration opens when the deploy lands. Switch to Demo Trading above to test it as a labelled simulation."); return; }
-    await withProgram("Register Falcon-512 identity", async (prog) => {
-      return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).registerFalcon([...id.publicKey] as never)
+    setRegisterError(null);
+    const err = await withProgram("Register Falcon-512 identity", async (prog) => {
+      // The IDL declares the pubkey arg as bytes, and Anchor 0.31 encodes
+      // bytes from a Buffer only. A plain array throws client side with
+      // "Blob.encode[data] requires (length 897) Buffer as src" before
+      // anything reaches the chain, so pass a real Buffer here.
+      return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).registerFalcon(Buffer.from(id.publicKey) as never)
         .accounts({ identity: identityPda(wallet.publicKey!), owner: wallet.publicKey!, systemProgram: SystemProgram.programId } as any)
         .rpc();
     });
+    if (err) setRegisterError(err);
   };
 
   const deposit = async () => {
@@ -802,7 +839,7 @@ function Terminal() {
     if (!intent.valid) return;
     const tp = parseFloat(tpInput);
     const sl = parseFloat(slInput);
-    setTpSl((t) => ({ ...t, [marketId]: { tp: Number.isFinite(tp) && tp > 0 ? tp : null, sl: Number.isFinite(sl) && sl > 0 ? sl : null, side } }));
+    setTpSl((t) => ({ ...t, [marketId]: { tp: Number.isFinite(tp) && tp > 0 ? tp : null, sl: Number.isFinite(sl) && sl > 0 ? sl : null, side, lev } }));
     await withProgram(`Open ${side} ${size} ${market.base} ${lev}x`, async (prog) => {
       await syncMark(prog);
       return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).openPosition(
@@ -825,11 +862,15 @@ function Terminal() {
     if (programDeployed === false) { setNotice(programBlockedNotice); return; }
     const id = identity;
     if (!id || !registered) { setNotice("Register your Falcon-512 identity first."); return; }
+    const prevPos = position;
+    const prevTpSl = tpSl[marketId];
+    const exitPrice = price;
     setTpSl((t) => { const n = { ...t }; delete n[marketId]; return n; });
     const payload = `falcon-perp|market:${marketId}|close|nonce:${Date.now()}`;
     const intent = await signIntent(id, payload);
     setLastIntent(intent);
-    await withProgram(`Close ${market.base} position`, async (prog) => {
+    let closeSig: string | null = null;
+    const err = await withProgram(`Close ${market.base} position`, async (prog) => {
       await syncMark(prog);
       return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).closePosition(
         marketId, [...intent.orderHash] as never, [...intent.signatureHash] as never
@@ -837,7 +878,25 @@ function Terminal() {
         market: marketPda(marketId), solMarket: marketPda(0), position: positionPda(marketId, wallet.publicKey!),
         identity: identityPda(wallet.publicKey!), owner: wallet.publicKey!,
       } as any).rpc();
-    });
+    }, (sig) => { closeSig = sig; });
+    if (!err && prevPos && prevPos.size !== 0) {
+      const side = prevPos.size > 0 ? "long" : "short";
+      const absSize = Math.abs(prevPos.size);
+      const pnlUsd = side === "long" ? absSize * (exitPrice - prevPos.entryPrice) : absSize * (prevPos.entryPrice - exitPrice);
+      const pnlSol = pnlUsd / (pricesRef.current.SOL || 1);
+      const notional = absSize * prevPos.entryPrice;
+      const marginUsd = Math.max(prevPos.collateral * (pricesRef.current.SOL || 1), 0.000001);
+      const lev = prevTpSl ? prevTpSl.lev : Math.min(10, Math.max(1, Math.round(notional / marginUsd)));
+      recordTrade({
+        id: `close-${Date.now()}`, market: market.symbol, side, size: absSize,
+        entryPrice: prevPos.entryPrice, exitPrice, pnlSol, pnlUsd,
+        leverage: lev, collateralSol: prevPos.collateral,
+        openedAt: prevPos.openedAt || Date.now(), closedAt: Date.now(), sig: closeSig, demo: false,
+        reason: "closed by you",
+        orderHash: shortHex(toHex(intent.orderHash), 12),
+        falconSigHash: shortHex(toHex(intent.signatureHash), 12),
+      });
+    }
   };
 
   const withdraw = async () => {
@@ -912,6 +971,12 @@ function Terminal() {
     const pnlUsd = pos.side === "long" ? pos.size * (mark - pos.entryPrice) : pos.size * (pos.entryPrice - mark);
     const pnlSol = pnlUsd / (pricesRef.current.SOL || 1);
     const returned = Math.max(0, pos.collateralSol + pnlSol);
+    recordTrade({
+      id: pos.id, market: m.symbol, side: pos.side, size: pos.size,
+      entryPrice: pos.entryPrice, exitPrice: mark, pnlSol, pnlUsd,
+      leverage: pos.leverage, collateralSol: pos.collateralSol,
+      openedAt: pos.openedAt, closedAt: Date.now(), sig: null, demo: true, reason,
+    });
     setDemo((prev) => prev ? { ...prev, marginSol: prev.marginSol + returned, positions: prev.positions.filter((p) => p.id !== posId) } : prev);
     const t = pushTx(`DEMO close ${pos.side} ${pos.size.toFixed(4)} ${m.base} at ${fmtUsd(mark, m.decimals)}, ${reason}, PnL $${pnlUsd.toFixed(2)}`);
     updateTx(t, { status: "confirmed" });
@@ -1008,7 +1073,7 @@ function Terminal() {
         lines.push("Step 2 SKIPPED: no Falcon identity yet. Create one above to see the Falcon-512 signature check.");
       }
       lines.push(demoRegistered
-        ? "Your Falcon-512 identity is DEMO registered locally in this browser. Onchain registration happens once the program deploys."
+        ? "Your Falcon-512 identity is DEMO registered locally in this browser. Switch to Onchain above to register onchain."
         : "Your Falcon-512 identity is not DEMO registered yet. Create and register it above to complete the demo flow.");
       lines.unshift(passed === 3
         ? "DEMO drill PASSED, 3 of 3 checks passed, simulated offchain, no onchain transaction."
@@ -1029,14 +1094,17 @@ function Terminal() {
       setDrillResult("Drill FAILED: the Ed25519 only withdraw went through. Do not trust this build.");
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      // A missing program or position account, or a network failure, is not
-      // a rejection, it means there was nothing deployed to reject the
-      // withdraw, or devnet could not be reached. Never report that as
-      // "blocked as designed".
-      if (/not found|AccountNotFound|Program .* not found|could not find|failed to fetch|network|timeout|timed out|ERR_/i.test(msg)) {
-        setDrillResult(`Drill BLOCKED, not a pass or a fail: the drill could not run, the program or position account was not found on devnet: ${msg.slice(0, 220)}`);
-      } else {
+      // Only a real program rejection counts as a pass. A program rejection
+      // names the program in the error: a custom program error, an
+      // AnchorError, a simulation failure, or a failed program invocation.
+      // Anything else, a missing Buffer, a ReferenceError, a TypeError, a
+      // network or timeout failure, a wallet rejection, or an account that
+      // was never found, is a client side error, not a program rejection,
+      // and must never be reported as "blocked as designed".
+      if (/custom program error|AnchorError|Error Code|Program failed to complete|simulation failed|invalid account data|Cross-program invocation|InstructionFallback|Program .* failed/i.test(msg)) {
         setDrillResult(`Drill PASSED, BLOCKED AS DESIGNED: the program rejected the Ed25519 only withdraw with: ${msg.slice(0, 220)}`);
+      } else {
+        setDrillResult(`Drill BLOCKED, not a pass or a fail: the drill could not run, the error came from this browser or the wallet, not from the program: ${msg.slice(0, 220)}`);
       }
     }
   };
@@ -1204,7 +1272,7 @@ function Terminal() {
 
       {mode === "demo" && (
         <div className="border-b border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-3 py-2 text-xs text-[#d6ccff]">
-          <span className="font-bold">DEMO TRADING.</span> Simulated fills at the live CoinGecko mark price, no onchain transactions, no real money. Your devnet wallet balance is copied into local demo bookkeeping, positions and orders are stored in this browser. Switch to Onchain in the top bar once the program deploys.
+          <span className="font-bold">DEMO TRADING.</span> Simulated fills at the live CoinGecko mark price, no onchain transactions, no real money. Your devnet wallet balance is copied into local demo bookkeeping, positions and orders are stored in this browser. Switch to Onchain in the top bar to trade onchain.
         </div>
       )}
 
@@ -1441,24 +1509,24 @@ function Terminal() {
               )}
               {bottomTab === "history" && (
                 <div>
-                  <h2 className="mb-2 text-xs font-bold">Trade history, this session</h2>
-                  {txs.length === 0 ? (
-                    <div>
-                      <p className="text-sm font-semibold text-zinc-200">No transactions yet in this session.</p>
-                      <p className="mt-1 text-sm text-zinc-400">Deposits, orders, closes, and withdrawals will list here with their devnet explorer links once you trade.</p>
-                    </div>
-                  ) : (
-                    <ul className="space-y-2 text-sm">
-                      {txs.map((t, i) => (
-                        <li key={i} className="rounded-md bg-white/5 p-2">
-                          <div className="flex justify-between gap-2"><span>{t.label}</span><span className={t.status === "confirmed" ? "text-[#00c896]" : t.status === "failed" ? "text-[#f6465d]" : "text-amber-300"}>{t.status}</span></div>
-                          {t.sig && <a className="font-mono text-xs text-[#AB9FF2] underline" href={`https://explorer.solana.com/tx/${t.sig}?cluster=devnet`} target="_blank" rel="noreferrer">{t.sig.slice(0, 24)}...</a>}
-                          {t.label.startsWith("DEMO") && <div className="text-xs text-[#AB9FF2]">Demo entry, no onchain transaction, no explorer link.</div>}
-                          {t.error && <div className="text-xs text-red-300">{t.error}</div>}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                  <TradeHistory trades={trades} />
+                  <div className="mt-4">
+                    <h2 className="mb-2 text-xs font-bold">Transactions, this session</h2>
+                    {txs.length === 0 ? (
+                      <p className="text-sm text-zinc-400">No transactions yet in this session.</p>
+                    ) : (
+                      <ul className="space-y-2 text-sm">
+                        {txs.map((t, i) => (
+                          <li key={i} className="rounded-md bg-white/5 p-2">
+                            <div className="flex justify-between gap-2"><span>{t.label}</span><span className={t.status === "confirmed" ? "text-[#00c896]" : t.status === "failed" ? "text-[#f6465d]" : "text-amber-300"}>{t.status}</span></div>
+                            {t.sig && <a className="font-mono text-xs text-[#AB9FF2] underline" href={`https://explorer.solana.com/tx/${t.sig}?cluster=devnet`} target="_blank" rel="noreferrer">{t.sig.slice(0, 24)}...</a>}
+                            {t.label.startsWith("DEMO") && <div className="text-xs text-[#AB9FF2]">Demo entry, no onchain transaction, no explorer link.</div>}
+                            {t.error && <div className="text-xs text-red-300">{t.error}</div>}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
                 </div>
               )}
               {bottomTab === "quantum" && (
@@ -1470,12 +1538,12 @@ function Terminal() {
                   <div className={`mt-3 max-w-3xl rounded-md border p-3 text-sm ${isRegistered ? "border-[#AB9FF2]/40 bg-[#AB9FF2]/5 text-zinc-200" : "border-[#1c2330] bg-white/5 text-zinc-300"}`}>
                     {isRegistered ? (
                       mode === "demo" ? (
-                        <><span className="font-bold text-[#AB9FF2]">Falcon-512 DEMO registered.</span> Your Falcon-512 keypair was created in this browser and recorded locally as DEMO registered, so you can test the full flow now. Onchain registration happens once the program deploys. No onchain transaction happened.</>
+                        <><span className="font-bold text-[#AB9FF2]">Falcon-512 DEMO registered.</span> Your Falcon-512 keypair was created in this browser and recorded locally as DEMO registered, so you can test the full flow now. Switch to Onchain above to register onchain. No onchain transaction happened.</>
                       ) : (
                         <><span className="font-bold text-[#AB9FF2]">Falcon-512 registered.</span> Your Falcon-512 keypair was created in this browser and registered onchain, so your orders are signed with Falcon-512 as well as Ed25519.</>
                       )
                     ) : (
-                      <><span className="font-bold text-zinc-100">Falcon-512 not registered.</span> No Falcon-512 keypair has been created in this browser and registered yet. Create one below to sign orders with Falcon-512 as well as Ed25519. {mode === "demo" ? "In Demo Trading, creating one records it locally as DEMO registered, so you can test the drill end to end now. Onchain registration needs the program deployed on devnet, which is still pending." : "Onchain registration needs the program deployed on devnet, which is still pending, so registration cannot complete onchain until the deploy lands."}</>
+                      <><span className="font-bold text-zinc-100">Falcon-512 not registered.</span> No Falcon-512 keypair has been created in this browser and registered yet. Create one below to sign orders with Falcon-512 as well as Ed25519. {mode === "demo" ? "In Demo Trading, creating one records it locally as DEMO registered, so you can test the drill end to end now. Switch to Onchain above to register onchain." : programDeployed === false ? "Onchain registration needs the program deployed on devnet, which is still pending, so registration cannot complete onchain until the deploy lands." : "Registration writes your 897 byte Falcon-512 pubkey onchain for about 0.003 SOL and needs a wallet signature."}</>
                     )}
                     {!wallet.publicKey && <span className="mt-1 block">Connect a devnet wallet first.</span>}
                     {wallet.publicKey && mode === "onchain" && programDeployed === false && !registered && <span className="mt-1 block text-amber-300">The onchain program is not deployed on devnet yet, so the register button below cannot complete onchain. Creating the keypair in this browser still works. Switch to Demo Trading above to test registration and the drill as labelled simulations.</span>}
@@ -1505,6 +1573,15 @@ function Terminal() {
                   <AnimatePresence>
                     {hints.register && (
                       <motion.p key="register-hint" data-hint="register" initial={{ opacity: 0, y: -6, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -4 }} transition={{ type: "spring", stiffness: 500, damping: 30 }} className="mt-2 max-w-3xl text-xs text-amber-300">{hints.register}</motion.p>
+                    )}
+                  </AnimatePresence>
+                  <AnimatePresence>
+                    {registerError && (
+                      <motion.div key="register-error" data-hint="register-error" initial={{ opacity: 0, y: -6, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -4 }} transition={{ type: "spring", stiffness: 500, damping: 30 }} className="mt-2 max-w-3xl rounded-md border border-[#f6465d]/40 bg-[#f6465d]/10 px-2 py-2 text-[11px] leading-snug text-red-200">
+                        Registration failed: {registerError}{" "}
+                        <TapButton className="font-semibold underline" onClick={registerFalcon}>Retry</TapButton>{" "}
+                        <TapButton className="underline" onClick={() => setRegisterError(null)}>Dismiss</TapButton>
+                      </motion.div>
                     )}
                   </AnimatePresence>
                   {mode === "demo" && <p className="mt-2 max-w-3xl text-[11px] text-[#d6ccff]">Demo Trading is on. Registering records your Falcon-512 identity locally as DEMO registered, and the drill runs as a labelled simulation against your demo margin. Nothing here touches the chain.</p>}

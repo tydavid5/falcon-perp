@@ -49,7 +49,7 @@ type Flash = "idle" | "accept" | "deny";
 // onBlocked so the caller shows it inline right next to the button.
 // Every tap also fires one 10ms haptic pulse where supported.
 export function GlowButton(props: {
-  onClick?: () => void;
+  onClick?: (e: React.MouseEvent) => void;
   blockedReason?: string | null;
   onBlocked?: (reason: string) => void;
   disabled?: boolean;
@@ -65,7 +65,7 @@ export function GlowButton(props: {
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setFlash("idle"), FLASH_MS);
   };
-  const handle = () => {
+  const handle = (e: React.MouseEvent) => {
     if (props.disabled) return;
     tapHaptic(reduce);
     if (props.blockedReason) {
@@ -74,7 +74,7 @@ export function GlowButton(props: {
       return;
     }
     fire("accept");
-    props.onClick?.();
+    props.onClick?.(e);
   };
   return (
     <motion.button
@@ -109,7 +109,7 @@ export function GlowButton(props: {
 // green or red verdict here, the state change itself is the answer.
 // Every tap also fires one 10ms haptic pulse where supported.
 export function TapButton(props: {
-  onClick?: () => void;
+  onClick?: (e: React.MouseEvent) => void;
   disabled?: boolean;
   className?: string;
   title?: string;
@@ -118,13 +118,13 @@ export function TapButton(props: {
   const [flash, setFlash] = useState(false);
   const timer = useRef<number | null>(null);
   const reduce = useReducedMotion();
-  const handle = () => {
+  const handle = (e: React.MouseEvent) => {
     if (props.disabled) return;
     tapHaptic(reduce);
     setFlash(true);
     if (timer.current) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setFlash(false), FLASH_MS);
-    props.onClick?.();
+    props.onClick?.(e);
   };
   return (
     <motion.button
