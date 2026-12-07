@@ -490,7 +490,7 @@ function Terminal() {
   const [verifyResult, setVerifyResult] = useState<string | null>(null);
   const [quantumSafe, setQuantumSafe] = useState(true);
   const [drillResult, setDrillResult] = useState<string | null>(null);
-  const [bottomTab, setBottomTab] = useState<"positions" | "orders" | "history" | "quantum">("positions");
+  const [bottomTab, setBottomTab] = useState<"positions" | "orders" | "history" | "quantum" | "transactions">("positions");
   const [showMarketDetails, setShowMarketDetails] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   // Once the program not deployed banner is dismissed, it stays dismissed
@@ -712,6 +712,7 @@ function Terminal() {
     } catch (e) {
       let msg = e instanceof Error ? e.message.slice(0, 200) : "Transaction failed.";
       if (/AccountNotInitialized|3012/.test(msg)) msg = "No margin deposited for this market yet. Deposit SOL first, then place the order.";
+      if (/NoOpenPosition|6008/.test(msg)) msg = "No open position in this market to close.";
       updateTx(t, { status: "failed", error: msg });
       setNotice(msg);
       if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(msg);
@@ -886,6 +887,7 @@ function Terminal() {
       return;
     }
     if (programDeployed === false) { setNotice(programBlockedNotice); return; }
+    if (!position || position.size === 0) { setNotice(`No open position in ${market.symbol} to close. Open a position first.`); return; }
     const id = identity;
     if (!id || !registered) { setNotice("Register your Falcon-512 identity first."); return; }
     const prevPos = position;
@@ -1393,6 +1395,7 @@ function Terminal() {
               {tabBtn("orders", "Open Orders", <ListOrdered className="h-3.5 w-3.5" />)}
               {tabBtn("history", "Trade History", <History className="h-3.5 w-3.5" />)}
               {tabBtn("quantum", "Quantum Safety", <FalconMark className="h-3.5 w-3.5" />)}
+              {tabBtn("transactions", "Transactions", <ListOrdered className="h-3.5 w-3.5" />)}
             </div>
             <div className="p-3">
               {bottomTab === "positions" && (
@@ -1547,23 +1550,25 @@ function Terminal() {
               {bottomTab === "history" && (
                 <div>
                   <TradeHistory trades={trades} />
-                  <div className="mt-4">
-                    <h2 className="mb-2 text-xs font-bold">Transactions, this session</h2>
-                    {txs.length === 0 ? (
-                      <p className="text-sm text-zinc-400">No transactions yet in this session.</p>
-                    ) : (
-                      <ul className="space-y-2 text-sm">
-                        {txs.map((t, i) => (
-                          <li key={i} className="rounded-md bg-white/5 p-2">
-                            <div className="flex justify-between gap-2"><span>{t.label}</span><span className={t.status === "confirmed" ? "text-[#00c896]" : t.status === "failed" ? "text-[#f6465d]" : "text-amber-300"}>{t.status}</span></div>
-                            {t.sig && <a className="font-mono text-xs text-[#AB9FF2] underline" href={`https://explorer.solana.com/tx/${t.sig}?cluster=devnet`} target="_blank" rel="noreferrer">{t.sig.slice(0, 24)}...</a>}
-                            {t.label.startsWith("DEMO") && <div className="text-xs text-[#AB9FF2]">Demo entry, no onchain transaction, no explorer link.</div>}
-                            {t.error && <div className="text-xs text-red-300">{t.error}</div>}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
+                </div>
+              )}
+              {bottomTab === "transactions" && (
+                <div>
+                  <h2 className="mb-2 text-xs font-bold">Transactions, this session</h2>
+                  {txs.length === 0 ? (
+                    <p className="text-sm text-zinc-400">No transactions yet in this session.</p>
+                  ) : (
+                    <ul className="space-y-2 text-sm">
+                      {txs.map((t, i) => (
+                        <li key={i} className="rounded-md bg-white/5 p-2">
+                          <div className="flex justify-between gap-2"><span>{t.label}</span><span className={t.status === "confirmed" ? "text-[#00c896]" : t.status === "failed" ? "text-[#f6465d]" : "text-amber-300"}>{t.status}</span></div>
+                          {t.sig && <a className="font-mono text-xs text-[#AB9FF2] underline" href={`https://explorer.solana.com/tx/${t.sig}?cluster=devnet`} target="_blank" rel="noreferrer">{t.sig.slice(0, 24)}...</a>}
+                          {t.label.startsWith("DEMO") && <div className="text-xs text-[#AB9FF2]">Demo entry, no onchain transaction, no explorer link.</div>}
+                          {t.error && <div className="text-xs text-red-300">{t.error}</div>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               )}
               {bottomTab === "quantum" && (
