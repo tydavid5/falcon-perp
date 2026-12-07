@@ -1,4 +1,4 @@
-# Mainnet Readiness
+# Mainnet Ready?
 
 FalconPerp runs on Solana devnet today. It is not a mainnet product, and this note states plainly what would have to change before real funds could touch it. Nothing here is claimed as done.
 
@@ -9,7 +9,7 @@ FalconPerp runs on Solana devnet today. It is not a mainnet product, and this no
 - Falcon-512 identity registration onchain, order intents signed twice, Ed25519 for the transaction and Falcon-512 for the intent, with the order hash and Falcon signature hash recorded onchain.
 - Demo Trading mode in the UI, clearly labelled, for trying the flow without a deployed program.
 
-## What blocks real money
+## What blocks real money from being traded
 
 1. **No mainnet deployment.** The program, markets, and identities exist only on devnet. A mainnet deploy needs real SOL for the program account, buffer, and rent, plus fresh market initialization.
 2. **No audit.** The program is unaudited. Margin, liquidation, funding, and the Falcon identity logic must be audited by an independent firm before real collateral is accepted. A bug in any of these could drain user funds.
