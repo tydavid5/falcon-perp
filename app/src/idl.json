@@ -142,7 +142,7 @@
               },
               {
                 "kind": "account",
-                "type": "publicKey",
+                "type": "pubkey",
                 "path": "owner"
               }
             ],
@@ -207,7 +207,7 @@
               },
               {
                 "kind": "account",
-                "type": "publicKey",
+                "type": "pubkey",
                 "path": "owner"
               }
             ],
@@ -332,7 +332,7 @@
               },
               {
                 "kind": "account",
-                "type": "publicKey",
+                "type": "pubkey",
                 "path": "owner"
               }
             ],
@@ -361,7 +361,7 @@
               },
               {
                 "kind": "account",
-                "type": "publicKey",
+                "type": "pubkey",
                 "path": "owner"
               }
             ],
@@ -507,7 +507,7 @@
               },
               {
                 "kind": "account",
-                "type": "publicKey",
+                "type": "pubkey",
                 "path": "owner"
               }
             ],
@@ -536,7 +536,7 @@
               },
               {
                 "kind": "account",
-                "type": "publicKey",
+                "type": "pubkey",
                 "path": "owner"
               }
             ],
@@ -727,7 +727,7 @@
               },
               {
                 "kind": "account",
-                "type": "publicKey",
+                "type": "pubkey",
                 "path": "position.owner"
               }
             ],
@@ -818,7 +818,7 @@
               },
               {
                 "kind": "account",
-                "type": "publicKey",
+                "type": "pubkey",
                 "path": "owner"
               }
             ],
@@ -998,7 +998,7 @@
         "fields": [
           {
             "name": "owner",
-            "type": "publicKey"
+            "type": "pubkey"
           },
           {
             "name": "falconPubkeyHash",
@@ -1036,7 +1036,7 @@
         "fields": [
           {
             "name": "owner",
-            "type": "publicKey"
+            "type": "pubkey"
           },
           {
             "name": "marketId",

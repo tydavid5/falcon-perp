@@ -7,6 +7,7 @@ import { AnchorProvider, BN, Program } from "@coral-xyz/anchor";
 import { AnimatePresence, motion } from "framer-motion";
 import { Activity, ArrowDownRight, ArrowUpRight, Wallet, Zap, BookOpen, History, ListOrdered } from "lucide-react";
 import { FalconMark } from "./FalconMark";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { LiveChart, TIMEFRAMES, type Timeframe, type HistPoint, type CandleBar } from "./LiveChart";
 import type { UTCTimestamp } from "lightweight-charts";
 import "@solana/wallet-adapter-react-ui/styles.css";
@@ -128,14 +129,30 @@ const KRAKEN_INTERVAL: Record<Timeframe, number> = { "1m": 1, "5m": 5, "15m": 15
 async function fetchJson(url: string) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("Response was not JSON, likely a geo-block or error page");
+  }
+}
+
+// A candle source only counts when its bars are real numbers. A geo-block
+// page, an empty array, or a row of nulls falls through to the next source.
+function validBars(bars: RawBar[]): boolean {
+  if (!Array.isArray(bars) || bars.length < 10) return false;
+  return bars.every((b) =>
+    Number.isFinite(b.t) && Number.isFinite(b.o) && Number.isFinite(b.h) &&
+    Number.isFinite(b.l) && Number.isFinite(b.c) && Number.isFinite(b.v) && b.h >= b.l);
 }
 
 async function binanceKlines(base: string, tf: Timeframe, host: string): Promise<{ bars: RawBar[]; source: string }> {
   const data = await fetchJson(`https://${host}/api/v3/klines?symbol=${BINANCE_SYMBOL[base]}&interval=${tf}&limit=200`);
   if (!Array.isArray(data) || data.length < 10) throw new Error("Binance returned too few klines");
+  const bars = data.map((k: string[]) => ({ t: Number(k[0]), o: parseFloat(k[1]), h: parseFloat(k[2]), l: parseFloat(k[3]), c: parseFloat(k[4]), v: parseFloat(k[5]) }));
+  if (!validBars(bars)) throw new Error("Binance returned bad candle data");
   return {
-    bars: data.map((k: string[]) => ({ t: Number(k[0]), o: parseFloat(k[1]), h: parseFloat(k[2]), l: parseFloat(k[3]), c: parseFloat(k[4]), v: parseFloat(k[5]) })),
+    bars,
     source: host === "api.binance.com" ? "Binance spot" : "Binance US spot",
   };
 }
@@ -146,10 +163,9 @@ async function krakenKlines(base: string, tf: Timeframe): Promise<{ bars: RawBar
   const key = Object.keys(data.result).find((k) => k !== "last");
   const rows: unknown[][] = key ? data.result[key] : [];
   if (!Array.isArray(rows) || rows.length < 10) throw new Error("Kraken returned too few candles");
-  return {
-    bars: rows.slice(-200).map((r) => ({ t: Number(r[0]) * 1000, o: parseFloat(r[1] as string), h: parseFloat(r[2] as string), l: parseFloat(r[3] as string), c: parseFloat(r[4] as string), v: parseFloat(r[6] as string) })),
-    source: "Kraken spot",
-  };
+  const bars = rows.slice(-200).map((r) => ({ t: Number(r[0]) * 1000, o: parseFloat(r[1] as string), h: parseFloat(r[2] as string), l: parseFloat(r[3] as string), c: parseFloat(r[4] as string), v: parseFloat(r[6] as string) }));
+  if (!validBars(bars)) throw new Error("Kraken returned bad candle data");
+  return { bars, source: "Kraken spot" };
 }
 
 function pointsToBars(pts: HistPoint[], tfSec: number): RawBar[] {
@@ -173,6 +189,7 @@ function useChartBars(base: string, timeframe: Timeframe, fallbackPts: HistPoint
   const [bars, setBars] = useState<RawBar[]>([]);
   const [source, setSource] = useState("Binance spot");
   const [status, setStatus] = useState<HistoryStatus>("loading");
+  const [chartError, setChartError] = useState<string | null>(null);
   const tfSec = TIMEFRAMES.find((t) => t.id === timeframe)?.seconds ?? 3600;
   const loadedOnce = useRef(false);
   useEffect(() => {
@@ -185,6 +202,7 @@ function useChartBars(base: string, timeframe: Timeframe, fallbackPts: HistPoint
         () => binanceKlines(base, timeframe, "api.binance.us"),
         () => krakenKlines(base, timeframe),
       ];
+      let lastError: string | null = null;
       for (const fn of tries) {
         try {
           const r = await fn();
@@ -192,18 +210,23 @@ function useChartBars(base: string, timeframe: Timeframe, fallbackPts: HistPoint
           setBars(r.bars);
           setSource(r.source);
           setStatus("live");
+          setChartError(null);
           loadedOnce.current = true;
           return;
-        } catch { /* try the next source */ }
+        } catch (e) {
+          lastError = e instanceof Error ? e.message : String(e);
+        }
       }
       const fb = pointsToBars(fallbackPts, tfSec);
       if (!alive) return;
-      if (fb.length >= 2) {
+      if (fb.length >= 2 && validBars(fb)) {
         setBars(fb);
         setSource("CoinGecko history");
         setStatus("live");
+        setChartError(null);
         loadedOnce.current = true;
       } else if (!loadedOnce.current) {
+        setChartError(lastError ? `Last candle source failed: ${lastError}. CoinGecko history had too few points.` : "All candle sources failed.");
         setStatus("unavailable");
       }
     };
@@ -212,7 +235,7 @@ function useChartBars(base: string, timeframe: Timeframe, fallbackPts: HistPoint
     return () => { alive = false; clearInterval(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [base, timeframe, fallbackPts, tfSec, retryKey]);
-  return { bars, source, status };
+  return { bars, source, status, chartError };
 }
 
 function PriceTick({ price, decimals, big }: { price: number; decimals: number; big?: boolean }) {
@@ -286,10 +309,21 @@ function Terminal() {
   const [nowMs, setNowMs] = useState(Date.now());
   useEffect(() => { const t = setInterval(() => setNowMs(Date.now()), 1000); return () => clearInterval(t); }, []);
 
+  const programErrorRef = useRef<string | null>(null);
   const program = useMemo(() => {
-    if (!wallet.publicKey) return null;
-    const provider = new AnchorProvider(connection, wallet as never, { commitment: "confirmed" });
-    return new Program(idl as never, provider);
+    if (!wallet.publicKey) { programErrorRef.current = null; return null; }
+    try {
+      const provider = new AnchorProvider(connection, wallet as never, { commitment: "confirmed" });
+      const prog = new Program(idl as never, provider);
+      programErrorRef.current = null;
+      return prog;
+    } catch (e) {
+      // A bad program build used to throw here during render and blank the
+      // whole page. Never let program setup take the terminal down.
+      programErrorRef.current = e instanceof Error ? e.message : "Program failed to load";
+      console.error("FalconPerp program failed to load:", e);
+      return null;
+    }
   }, [connection, wallet.publicKey]);
 
   const refresh = useCallback(async () => {
@@ -598,6 +632,12 @@ function Terminal() {
         </div>
       )}
 
+      {programErrorRef.current && (
+        <div className="border-b border-[#f6465d]/40 bg-[#f6465d]/10 px-3 py-2 text-sm text-red-200">
+          Onchain program failed to load: {programErrorRef.current}. Trading is off, the chart and prices still work.
+        </div>
+      )}
+
       <main className="flex-1">
         <div className="grid lg:grid-cols-[minmax(0,1fr)_340px]">
           <section className="min-w-0 border-b border-[#1c2330] lg:border-b-0 lg:border-r">
@@ -653,7 +693,9 @@ function Terminal() {
                     ))}
                     <span className="ml-2 text-[11px] text-zinc-600">TradingView style chart, drag to pan, zoom with the buttons or pinch, hover for OHLC</span>
                   </div>
-                  <LiveChart symbol={market.base} decimals={market.decimals} livePrice={price} timeframe={timeframe} bars={chartBars} status={chartData.status} onRetry={retryChart} volume24h={vol24} chartSource={chartData.source} />
+                  <ErrorBoundary label="Chart" resetKey={`${marketId}-${timeframe}`}>
+                    <LiveChart symbol={market.base} decimals={market.decimals} livePrice={price} timeframe={timeframe} bars={chartBars} status={chartData.status} onRetry={retryChart} volume24h={vol24} chartSource={chartData.source} chartError={chartData.chartError} />
+                  </ErrorBoundary>
                   <p className="mt-1 text-[11px] leading-relaxed text-zinc-600">Mark price, {source}. Pyth feed {shortHex(market.feedId, 12)}. Onchain mark {marketState ? fmtUsd(marketState.markPrice, market.decimals) : "not initialized yet, connect a wallet and sync the market to read it onchain"}. {!marketState && "Open interest, Long open, and Short open read from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending."}</p>
                 </div>
               </motion.div>
@@ -969,7 +1011,9 @@ export default function App() {
     <ConnectionProvider endpoint={DEVNET_RPC}>
       <WalletProvider wallets={wallets} autoConnect>
         <WalletModalProvider>
-          <Terminal />
+          <ErrorBoundary label="FalconPerp terminal">
+            <Terminal />
+          </ErrorBoundary>
         </WalletModalProvider>
       </WalletProvider>
     </ConnectionProvider>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   createChart, CandlestickSeries, HistogramSeries, CrosshairMode, ColorType,
   type IChartApi, type ISeriesApi, type CandlestickData, type HistogramData, type UTCTimestamp,
@@ -19,6 +19,21 @@ export type HistPoint = { t: number; p: number; v: number };
 export type HistoryStatus = "loading" | "live" | "unavailable";
 export type CandleBar = CandlestickData<UTCTimestamp> & { volume: number };
 
+// Bars fed to lightweight-charts must be finite, sorted, de-duplicated by
+// time, and have high >= low. Anything else makes setData or update throw,
+// and without a guard that throw used to unmount the whole page.
+export function sanitizeBars(bars: CandleBar[]): CandleBar[] {
+  const byTime = new Map<number, CandleBar>();
+  for (const b of bars) {
+    if (!b || !Number.isFinite(b.time) || !Number.isFinite(b.open) || !Number.isFinite(b.high) ||
+      !Number.isFinite(b.low) || !Number.isFinite(b.close) || !Number.isFinite(b.volume)) continue;
+    const high = Math.max(b.high, b.low, b.open, b.close);
+    const low = Math.min(b.high, b.low, b.open, b.close);
+    byTime.set(b.time, { ...b, high, low, volume: Math.max(0, b.volume) });
+  }
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
+}
+
 function fmtCompact(v: number) {
   if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
   if (v >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
@@ -26,10 +41,10 @@ function fmtCompact(v: number) {
   return `$${v.toFixed(2)}`;
 }
 
-export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status, onRetry, volume24h, chartSource }: {
+export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status, onRetry, volume24h, chartSource, chartError }: {
   symbol: string; decimals: number; livePrice: number; timeframe: Timeframe;
   bars: CandleBar[]; status: HistoryStatus; onRetry: () => void;
-  volume24h: number | null; chartSource: string;
+  volume24h: number | null; chartSource: string; chartError?: string | null;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -41,11 +56,19 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
   const [barCount, setBarCount] = useState(0);
   const [magnet, setMagnet] = useState(false);
   const [tool, setTool] = useState<"crosshair" | "trend" | "measure">("crosshair");
+  const [chartFailed, setChartFailed] = useState<string | null>(null);
+  const safeBars = useMemo(() => sanitizeBars(bars), [bars]);
+
+  useEffect(() => {
+    setChartFailed(null);
+  }, [symbol, timeframe]);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el || status !== "live") return;
-    const chart = createChart(el, {
+    let chart: IChartApi | null = null;
+    try {
+      chart = createChart(el, {
       width: el.clientWidth,
       height: 320,
       layout: { background: { type: ColorType.Solid, color: "#0a0e14" }, textColor: "#8a93a6", fontSize: 11 },
@@ -64,7 +87,7 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
     chartRef.current = chart;
     candleRef.current = candles;
     volumeRef.current = volume;
-    const ro = new ResizeObserver(() => chart.applyOptions({ width: el.clientWidth }));
+    const ro = new ResizeObserver(() => chart?.applyOptions({ width: el.clientWidth }));
     ro.observe(el);
     chart.subscribeCrosshairMove((param) => {
       if (!param.time || !param.seriesData || param.seriesData.size === 0) { setLegend(null); return; }
@@ -72,26 +95,33 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
       if (data && typeof data.open === "number") setLegend({ o: data.open, h: data.high, l: data.low, c: data.close });
       else setLegend(null);
     });
-    return () => { ro.disconnect(); chart.remove(); chartRef.current = null; candleRef.current = null; volumeRef.current = null; };
+    return () => { ro.disconnect(); chart?.remove(); chartRef.current = null; candleRef.current = null; volumeRef.current = null; };
+    } catch (e) {
+      setChartFailed(e instanceof Error ? e.message : "Chart failed to start");
+      if (chart) { try { chart.remove(); } catch { /* already torn down */ } }
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, timeframe, status, magnet]);
 
   useEffect(() => {
     if (!candleRef.current || !volumeRef.current || status !== "live") return;
-    barsRef.current = bars;
-    setBarCount(bars.length);
-    candleRef.current.setData(bars);
-    volumeRef.current.setData(bars.map((b) => ({
-      time: b.time,
-      value: b.volume,
-      color: b.close >= b.open ? "rgba(0, 200, 150, 0.4)" : "rgba(246, 70, 93, 0.4)",
-    } as HistogramData<UTCTimestamp>)));
-    if (bars.length > 0) {
+    if (safeBars.length < 2) return;
+    try {
+      barsRef.current = safeBars;
+      setBarCount(safeBars.length);
+      candleRef.current.setData(safeBars);
+      volumeRef.current.setData(safeBars.map((b) => ({
+        time: b.time,
+        value: b.volume,
+        color: b.close >= b.open ? "rgba(0, 200, 150, 0.4)" : "rgba(246, 70, 93, 0.4)",
+      } as HistogramData<UTCTimestamp>)));
       candleRef.current.priceScale().applyOptions({ autoScale: true });
-      chartRef.current?.timeScale().setVisibleRange({ from: bars[0].time, to: bars[bars.length - 1].time });
+      chartRef.current?.timeScale().setVisibleRange({ from: safeBars[0].time, to: safeBars[safeBars.length - 1].time });
+    } catch (e) {
+      setChartFailed(e instanceof Error ? e.message : "Chart failed to draw the candles");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bars, status]);
+  }, [safeBars, status]);
 
   useEffect(() => {
     const series = candleRef.current;
@@ -99,24 +129,30 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
     if (!series || !vol || status !== "live") return;
     const bars = barsRef.current;
     if (bars.length === 0) return;
-    const nowBucket = Math.floor(Date.now() / 1000 / tfSec) * tfSec as UTCTimestamp;
-    const last = bars[bars.length - 1];
-    if (nowBucket > last.time) {
-      const next: CandleBar = { time: nowBucket, open: last.close, high: Math.max(last.close, livePrice), low: Math.min(last.close, livePrice), close: livePrice, volume: 0 };
-      bars.push(next);
-      series.update(next);
-      vol.update({ time: nowBucket, value: next.volume, color: next.close >= next.open ? "rgba(0, 200, 150, 0.4)" : "rgba(246, 70, 93, 0.4)" });
-    } else {
-      const updated: CandleBar = {
-        ...last,
-        high: Math.max(last.high, livePrice),
-        low: Math.min(last.low, livePrice),
-        close: livePrice,
-        volume: last.volume,
-      };
-      bars[bars.length - 1] = updated;
-      series.update(updated);
-      vol.update({ time: updated.time, value: updated.volume, color: updated.close >= updated.open ? "rgba(0, 200, 150, 0.4)" : "rgba(246, 70, 93, 0.4)" });
+    if (!Number.isFinite(livePrice) || livePrice <= 0) return;
+    try {
+      const nowBucket = Math.floor(Date.now() / 1000 / tfSec) * tfSec as UTCTimestamp;
+      const last = bars[bars.length - 1];
+      if (nowBucket < last.time) return;
+      if (nowBucket > last.time) {
+        const next: CandleBar = { time: nowBucket, open: last.close, high: Math.max(last.close, livePrice), low: Math.min(last.close, livePrice), close: livePrice, volume: 0 };
+        bars.push(next);
+        series.update(next);
+        vol.update({ time: nowBucket, value: next.volume, color: next.close >= next.open ? "rgba(0, 200, 150, 0.4)" : "rgba(246, 70, 93, 0.4)" });
+      } else {
+        const updated: CandleBar = {
+          ...last,
+          high: Math.max(last.high, livePrice),
+          low: Math.min(last.low, livePrice),
+          close: livePrice,
+          volume: last.volume,
+        };
+        bars[bars.length - 1] = updated;
+        series.update(updated);
+        vol.update({ time: updated.time, value: updated.volume, color: updated.close >= updated.open ? "rgba(0, 200, 150, 0.4)" : "rgba(246, 70, 93, 0.4)" });
+      }
+    } catch (e) {
+      setChartFailed(e instanceof Error ? e.message : "Chart failed on a live tick");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [livePrice]);
@@ -125,19 +161,23 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
     const chart = chartRef.current;
     const bars = barsRef.current;
     if (!chart || bars.length === 0) return;
-    chart.timeScale().setVisibleRange({ from: bars[0].time, to: bars[bars.length - 1].time });
-    candleRef.current?.priceScale().applyOptions({ autoScale: true });
-    volumeRef.current?.priceScale().applyOptions({ autoScale: true });
+    try {
+      chart.timeScale().setVisibleRange({ from: bars[0].time, to: bars[bars.length - 1].time });
+      candleRef.current?.priceScale().applyOptions({ autoScale: true });
+      volumeRef.current?.priceScale().applyOptions({ autoScale: true });
+    } catch { /* keep the current view when the range is not usable */ }
   };
 
   const zoom = (factor: number) => {
     const chart = chartRef.current;
     if (!chart) return;
-    const range = chart.timeScale().getVisibleLogicalRange();
-    if (!range) return;
-    const center = (range.from + range.to) / 2;
-    const half = ((range.to - range.from) / 2) * factor;
-    chart.timeScale().setVisibleLogicalRange({ from: center - half, to: center + half });
+    try {
+      const range = chart.timeScale().getVisibleLogicalRange();
+      if (!range) return;
+      const center = (range.from + range.to) / 2;
+      const half = ((range.to - range.from) / 2) * factor;
+      chart.timeScale().setVisibleLogicalRange({ from: center - half, to: center + half });
+    } catch { /* keep the current zoom when the range is not usable */ }
   };
 
   const fmt = (v: number) => `$${v.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}`;
@@ -150,12 +190,14 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
       </div>
     );
   }
-  if (status === "unavailable" || bars.length < 2) {
+  if (status === "unavailable" || bars.length < 2 || chartFailed) {
     return (
       <div className="flex h-[340px] flex-col items-center justify-center gap-2 rounded-md border border-[#1c2330] bg-[#0d1117] text-center">
         <span className="text-sm text-zinc-300">{timeframe} chart unavailable right now.</span>
-        <span className="text-xs text-zinc-500">Binance, Kraken, and CoinGecko all failed to return candles. The live price above is current. The chart returns on the next refresh.</span>
-        <button onClick={onRetry} className="rounded-md bg-[#AB9FF2]/20 px-3 py-1 text-xs font-semibold text-[#AB9FF2]">Retry chart</button>
+        <span className="max-w-md text-xs text-zinc-500">
+          {chartFailed || chartError || "Binance, Kraken, and CoinGecko all failed to return candles. The live price above is current. The chart returns on the next refresh."}
+        </span>
+        <button onClick={() => { setChartFailed(null); onRetry(); }} className="rounded-md bg-[#AB9FF2]/20 px-3 py-1 text-xs font-semibold text-[#AB9FF2]">Retry chart</button>
       </div>
     );
   }

@@ -1,1 +1,1 @@
-{"root":["./src/App.tsx","./src/FalconMark.tsx","./src/LiveChart.tsx","./src/falcon.ts","./src/main.tsx","./vite.config.ts"],"version":"5.9.3"}
+{"root":["./src/App.tsx","./src/ErrorBoundary.tsx","./src/FalconMark.tsx","./src/LiveChart.tsx","./src/falcon.ts","./src/main.tsx","./vite.config.ts"],"version":"5.9.3"}
