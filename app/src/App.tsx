@@ -710,7 +710,8 @@ function Terminal() {
       await refresh();
       return null;
     } catch (e) {
-      const msg = e instanceof Error ? e.message.slice(0, 200) : "Transaction failed.";
+      let msg = e instanceof Error ? e.message.slice(0, 200) : "Transaction failed.";
+      if (/AccountNotInitialized|3012/.test(msg)) msg = "No margin deposited for this market yet. Deposit SOL first, then place the order.";
       updateTx(t, { status: "failed", error: msg });
       setNotice(msg);
       if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(msg);
@@ -833,6 +834,30 @@ function Terminal() {
     }
     const size = parseFloat(sizeInput);
     if (!size || size <= 0) { showHint("placeOrder", "Enter a size above 0 first."); return; }
+    // Onchain margin: open_position needs a position account with enough
+    // collateral, and only a deposit creates that account. If this wallet
+    // has not deposited for this market yet, or the collateral is short,
+    // deposit the shortfall first so one click on Place Order just works.
+    const solPrice = pricesRef.current.SOL || 0;
+    const marginUsd = (size * price) / lev;
+    const marginSol = solPrice > 0 ? marginUsd / solPrice : 0;
+    const haveSol = position ? position.collateral : 0;
+    if (marginSol > 0 && haveSol < marginSol) {
+      const depAmount = Math.max(Math.ceil((marginSol * 1.05 - haveSol) * 10000) / 10000 + 0.003, 0.001);
+      let walletSol = 0;
+      try { walletSol = (await connection.getBalance(wallet.publicKey!)) / LAMPORTS; } catch { walletSol = 0; }
+      if (walletSol < depAmount + 0.001) {
+        showHint("placeOrder", `Not enough SOL to open this trade. You need about ${depAmount.toFixed(4)} SOL for margin, you have ${walletSol.toFixed(4)} SOL in this wallet. Top up devnet SOL, or lower the size or leverage.`);
+        return;
+      }
+      setNotice(`Depositing ${depAmount.toFixed(4)} SOL margin for ${market.symbol} first, then opening your position.`);
+      const depErr = await withProgram(`Deposit ${depAmount.toFixed(4)} SOL margin`, async (prog) => {
+        return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).deposit(marketId, new BN(Math.round(depAmount * LAMPORTS)) as never)
+          .accounts({ position: positionPda(marketId, wallet.publicKey!), owner: wallet.publicKey!, systemProgram: SystemProgram.programId } as any)
+          .rpc();
+      });
+      if (depErr) return;
+    }
     const payload = `falcon-perp|market:${marketId}|${side}|size:${Math.round(size * 1e6)}|lev:${lev}|nonce:${Date.now()}`;
     const intent = await signIntent(id, payload);
     setLastIntent(intent);
