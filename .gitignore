@@ -5,4 +5,5 @@ dist/
 .DS_Store
 deploy-keypair.json
 program-keypair.json
+scripts/falcon-deploy.json
 *.log
