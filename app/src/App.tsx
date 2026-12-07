@@ -10,7 +10,7 @@ import { FalconMark } from "./FalconMark";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { LiveChart, TIMEFRAMES, type Timeframe, type HistPoint, type CandleBar } from "./LiveChart";
 import type { UTCTimestamp } from "lightweight-charts";
-import "@solana/wallet-adapter-react-ui/styles.css";
+import "./wallet-adapter-styles.css";
 import {
   MARKETS, PROGRAM_ID, DEVNET_RPC, createFalconIdentity, loadFalconIdentity,
   signIntent, toHex, shortHex, hexToBytes, verifyBytes, type FalconIdentity, type SignedIntent,
@@ -18,6 +18,7 @@ import {
 import idl from "./idl.json";
 
 const PROBLEM = "Solana perp traders hold margin in Ed25519 accounts, so one quantum break of that curve would let an attacker drain every open position at once.";
+const DEPLOY_WALLET = "EiYP9RvvFAVU2SbjQBeC9ELS7GtBQUQNnoKcsHQMAdpo";
 const LAMPORTS = LAMPORTS_PER_SOL;
 
 type MarketState = {
@@ -129,8 +130,8 @@ const BINANCE_SYMBOL: Record<string, string> = { SOL: "SOLUSDT", BTC: "BTCUSDT",
 const KRAKEN_PAIR: Record<string, string> = { SOL: "SOLUSD", BTC: "XBTUSD", ETH: "ETHUSD" };
 const KRAKEN_INTERVAL: Record<Timeframe, number> = { "1m": 1, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440 };
 
-async function fetchJson(url: string) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+async function fetchJson(url: string, timeoutMs = 8000) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const text = await res.text();
   try {
@@ -151,7 +152,7 @@ function validBars(bars: RawBar[]): boolean {
 
 // Last good candles are cached in the browser so a reload shows the chart
 // at once instead of waiting on the network. Caching is best effort.
-const BARS_CACHE_PREFIX = "falconperp:bars:";
+const BARS_CACHE_PREFIX = "falconperp:bars:v2:";
 function readCachedBars(base: string, tf: Timeframe): { bars: RawBar[]; source: string } | null {
   try {
     const raw = localStorage.getItem(`${BARS_CACHE_PREFIX}${base}:${tf}`);
@@ -190,19 +191,81 @@ async function krakenKlines(base: string, tf: Timeframe): Promise<{ bars: RawBar
   return { bars, source: "Kraken spot" };
 }
 
+const COINBASE_PRODUCT: Record<string, string> = { SOL: "SOL-USD", BTC: "BTC-USD", ETH: "ETH-USD" };
+
+// Coinbase Exchange candles are [time, low, high, open, close, volume],
+// newest first. The endpoint sends Access-Control-Allow-Origin *, needs no
+// key, and is not geo-blocked in Nigeria, unlike Binance.
+async function coinbaseCandles(base: string, tf: Timeframe): Promise<{ bars: RawBar[]; source: string }> {
+  const tfSec = TIMEFRAMES.find((t) => t.id === tf)?.seconds ?? 3600;
+  const data = await fetchJson(`https://api.exchange.coinbase.com/products/${COINBASE_PRODUCT[base]}/candles?granularity=${tfSec}`);
+  if (!Array.isArray(data) || data.length < 10) throw new Error("Coinbase returned too few candles");
+  const rows = (data as number[][]).slice().reverse();
+  const bars = rows.map((r) => ({ t: r[0] * 1000, o: r[3], h: r[2], l: r[1], c: r[4], v: r[5] }));
+  if (!validBars(bars)) throw new Error("Coinbase returned bad candle data");
+  return { bars: bars.slice(-200), source: "Coinbase spot" };
+}
+
+const BYBIT_INTERVAL: Record<Timeframe, string> = { "1m": "1", "5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D" };
+
+async function bybitKlines(base: string, tf: Timeframe): Promise<{ bars: RawBar[]; source: string }> {
+  const data = await fetchJson(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${BINANCE_SYMBOL[base]}&interval=${BYBIT_INTERVAL[tf]}&limit=200`);
+  const list = data?.result?.list;
+  if (!data || data.retCode !== 0 || !Array.isArray(list) || list.length < 10) throw new Error("Bybit returned too few klines");
+  const rows = (list as string[][]).slice().reverse();
+  const bars = rows.map((k) => ({ t: Number(k[0]), o: parseFloat(k[1]), h: parseFloat(k[2]), l: parseFloat(k[3]), c: parseFloat(k[4]), v: parseFloat(k[5]) }));
+  if (!validBars(bars)) throw new Error("Bybit returned bad candle data");
+  return { bars: bars.slice(-200), source: "Bybit spot" };
+}
+
+// Direct CoinGecko history fetch with the day range the timeframe needs,
+// so the fallback never has to build 1h candles from 1 day of points.
+const COINGECKO_ID: Record<string, string> = { SOL: "solana", BTC: "bitcoin", ETH: "ethereum" };
+async function fetchCoinGeckoPoints(base: string, days: number): Promise<HistPoint[]> {
+  const data = await fetchJson(`https://api.coingecko.com/api/v3/coins/${COINGECKO_ID[base]}/market_chart?vs_currency=usd&days=${days}`, 8000);
+  const pts: [number, number][] = data.prices || [];
+  if (pts.length < 2) throw new Error("CoinGecko returned too few points");
+  const vols: [number, number][] = data.total_volumes || [];
+  return pts.map(([t, p], i) => ({ t, p, v: vols[i] ? vols[i][1] : 0 }));
+}
+
 function pointsToBars(pts: HistPoint[], tfSec: number): RawBar[] {
-  const buckets = new Map<number, HistPoint[]>();
-  for (const pt of pts) {
-    const b = Math.floor(pt.t / 1000 / tfSec) * tfSec;
-    const arr = buckets.get(b) || [];
-    arr.push(pt);
-    buckets.set(b, arr);
-  }
+  if (pts.length < 2) return [];
+  const sorted = [...pts].sort((a, b) => a.t - b.t);
+  // CoinGecko points are sparse: 1 day of points is one per 5 minutes, 7
+  // days is one per hour, 30 days is one per hour. A bucket that holds a
+  // single point used to get open equal to close, so every candle rendered
+  // green even when the price fell. The open of a bucket is now the last
+  // known price before the bucket, the close is the last point inside it,
+  // so a falling interval draws a red candle. A bucket with no point at
+  // all is skipped, gaps are honest. Volume is the change in CoinGecko's
+  // rolling total volume across the bucket, not the total itself.
+  const firstBucket = Math.floor(sorted[0].t / 1000 / tfSec) * tfSec;
+  const lastBucket = Math.floor(sorted[sorted.length - 1].t / 1000 / tfSec) * tfSec;
   const out: RawBar[] = [];
-  for (const [time, arr] of [...buckets.entries()].sort((a, b) => a[0] - b[0])) {
-    if (arr.length === 0) continue;
-    const prices = arr.map((x) => x.p);
-    out.push({ t: time * 1000, o: arr[0].p, h: Math.max(...prices), l: Math.min(...prices), c: arr[arr.length - 1].p, v: arr[arr.length - 1].v });
+  let prevPrice = sorted[0].p;
+  let prevVol = sorted[0].v;
+  let idx = 0;
+  for (let b = firstBucket; b <= lastBucket; b += tfSec) {
+    const inBucket: HistPoint[] = [];
+    while (idx < sorted.length && Math.floor(sorted[idx].t / 1000 / tfSec) * tfSec === b) {
+      inBucket.push(sorted[idx]);
+      idx++;
+    }
+    if (inBucket.length === 0) continue;
+    const open = prevPrice;
+    const close = inBucket[inBucket.length - 1].p;
+    const prices = inBucket.map((x) => x.p);
+    out.push({
+      t: b * 1000,
+      o: open,
+      h: Math.max(open, close, ...prices),
+      l: Math.min(open, close, ...prices),
+      c: close,
+      v: Math.max(0, inBucket[inBucket.length - 1].v - prevVol),
+    });
+    prevPrice = close;
+    prevVol = inBucket[inBucket.length - 1].v;
   }
   return out;
 }
@@ -232,13 +295,62 @@ function useChartBars(base: string, timeframe: Timeframe, fallbackPts: HistPoint
       const bestRef = { current: Infinity };
       let settled = 0;
       let lastError: string | null = null;
-      // All three sources start at the same time. The first success draws
+      let fallbackDone = false;
+      // Paint CoinGecko history when the kline sources have not delivered.
+      // It also caches the fallback bars, so a reload paints instantly even
+      // where every kline source is geo-blocked. A kline source landing
+      // later still upgrades the chart, the priority check below allows it.
+      const paintFallback = (fb: RawBar[]): boolean => {
+        if (!alive || bestRef.current !== Infinity) return false;
+        if (fb.length < 2 || !validBars(fb)) return false;
+        setBars(fb);
+        setSource("CoinGecko history");
+        setStatus("live");
+        setChartError(null);
+        loadedOnce.current = true;
+        writeCachedBars(base, timeframe, fb, "CoinGecko history");
+        return true;
+      };
+      const runFallback = async () => {
+        if (!alive || fallbackDone) return;
+        fallbackDone = true;
+        const fromProps = pointsToBars(fallbackRef.current, tfSec);
+        // Paint what the header history already has, so the chart is never
+        // empty while the better range loads.
+        paintFallback(fromProps);
+        // 1 day of points only makes about 25 bars on 1h. Fetch the range
+        // the timeframe actually needs and upgrade when it lands.
+        if (fromProps.length < 60) {
+          try {
+            const days = tfSec >= 86400 ? 30 : tfSec >= 3600 ? 7 : 1;
+            const pts = await fetchCoinGeckoPoints(base, days);
+            if (!alive || bestRef.current !== Infinity) return;
+            const fb = pointsToBars(pts, tfSec);
+            if (fb.length > fromProps.length) paintFallback(fb);
+          } catch { /* keep the bars already painted, if any */ }
+        }
+        if (!alive) return;
+        if (!loadedOnce.current && bestRef.current === Infinity) {
+          setChartError(lastError ? `Last candle source failed: ${lastError}. CoinGecko history had too few points.` : "All candle sources failed.");
+          setStatus("unavailable");
+        }
+      };
+      // All five sources start at the same time. The first success draws
       // the chart, and a higher priority source landing later upgrades it.
+      // Coinbase first: it sends Access-Control-Allow-Origin *, needs no
+      // key, and is not geo-blocked where Binance is. Binance.com answers
+      // 451 from restricted locations, Binance US is US only, Kraken and
+      // Bybit vary by region, so no single source can be trusted alone.
       const tries: Array<() => Promise<{ bars: RawBar[]; source: string }>> = [
+        () => coinbaseCandles(base, timeframe),
         () => binanceKlines(base, timeframe, "api.binance.com"),
         () => binanceKlines(base, timeframe, "api.binance.us"),
         () => krakenKlines(base, timeframe),
+        () => bybitKlines(base, timeframe),
       ];
+      // Do not let one hanging source delay the first paint: if nothing
+      // has landed in 4 seconds, fall back to CoinGecko history now.
+      const fallbackTimer = setTimeout(() => { void runFallback(); }, 4000);
       tries.forEach((fn, idx) => {
         fn().then((r) => {
           if (!alive || idx >= bestRef.current) return;
@@ -253,18 +365,10 @@ function useChartBars(base: string, timeframe: Timeframe, fallbackPts: HistPoint
           lastError = e instanceof Error ? e.message : String(e);
         }).finally(() => {
           settled += 1;
-          if (!alive || settled < tries.length || bestRef.current !== Infinity) return;
-          const fb = pointsToBars(fallbackRef.current, tfSec);
-          if (fb.length >= 2 && validBars(fb)) {
-            setBars(fb);
-            setSource("CoinGecko history");
-            setStatus("live");
-            setChartError(null);
-            loadedOnce.current = true;
-          } else if (!loadedOnce.current) {
-            setChartError(lastError ? `Last candle source failed: ${lastError}. CoinGecko history had too few points.` : "All candle sources failed.");
-            setStatus("unavailable");
-          }
+          if (!alive) return;
+          if (settled >= tries.length) clearTimeout(fallbackTimer);
+          if (settled < tries.length || bestRef.current !== Infinity) return;
+          void runFallback();
         });
       });
     };
@@ -336,6 +440,11 @@ function Terminal() {
   const [drillResult, setDrillResult] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"positions" | "orders" | "history" | "quantum">("positions");
   const [notice, setNotice] = useState<string | null>(null);
+  const [programDeployed, setProgramDeployed] = useState<boolean | null>(null);
+  const [programCheckSlow, setProgramCheckSlow] = useState(false);
+  const [deployBalance, setDeployBalance] = useState<number | null>(null);
+  const [marginError, setMarginError] = useState<string | null>(null);
+  const [lastMarginAction, setLastMarginAction] = useState<"deposit" | "withdraw" | null>(null);
   const [timeframe, setTimeframe] = useState<Timeframe>("1h");
   const [chartRetry, setChartRetry] = useState(0);
   const [reduceOnly, setReduceOnly] = useState(false);
@@ -348,6 +457,7 @@ function Terminal() {
   useEffect(() => { const t = setInterval(() => setNowMs(Date.now()), 1000); return () => clearInterval(t); }, []);
 
   const programErrorRef = useRef<string | null>(null);
+  const programBlockedNotice = "The FalconPerp program is not deployed on devnet yet, so this cannot complete onchain right now. The chart, prices, and offchain Falcon signing still work. Try again after the deploy lands.";
   const program = useMemo(() => {
     if (!wallet.publicKey) { programErrorRef.current = null; return null; }
     try {
@@ -363,6 +473,33 @@ function Terminal() {
       return null;
     }
   }, [connection, wallet.publicKey]);
+
+  // The Program object builds fine from the IDL even when the program
+  // account does not exist onchain, so check the account directly. This is
+  // what decides whether deposit, withdraw, and trading can work at all.
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const info = await connection.getAccountInfo(new PublicKey(PROGRAM_ID));
+        if (alive) setProgramDeployed(info !== null);
+      } catch { if (alive) setProgramDeployed(null); }
+      try {
+        const bal = await connection.getBalance(new PublicKey(DEPLOY_WALLET));
+        if (alive) setDeployBalance(bal / LAMPORTS);
+      } catch { /* balance is a nice to have, the status line works without it */ }
+    })();
+    return () => { alive = false; };
+  }, [connection]);
+
+  // If devnet does not answer, say so after 10 seconds instead of leaving
+  // the status box on "checking" forever. Onchain actions then try the
+  // real call and show the real error instead of a fake status.
+  useEffect(() => {
+    if (programDeployed !== null) return;
+    const t = setTimeout(() => setProgramCheckSlow(true), 10000);
+    return () => clearTimeout(t);
+  }, [programDeployed]);
 
   const refresh = useCallback(async () => {
     if (!program || !wallet.publicKey) { setLoading(false); return; }
@@ -401,15 +538,24 @@ function Terminal() {
 
   const withProgram = async (label: string, fn: (prog: Program) => Promise<string>) => {
     if (!program || !wallet.publicKey) { setNotice(!wallet.publicKey ? "Connect a devnet wallet first." : "The onchain program is not deployed yet, so this cannot complete onchain right now."); return; }
+    if (programDeployed === false) {
+      const msg = "The onchain program is not deployed yet, so this cannot complete onchain right now.";
+      setNotice(msg);
+      if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(msg);
+      return;
+    }
     setBusy(label);
     const t = pushTx(label);
     try {
       const sig = await fn(program);
       updateTx(t, { sig, status: "confirmed" });
+      if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(null);
       await refresh();
     } catch (e) {
-      updateTx(t, { status: "failed", error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
-      setNotice(e instanceof Error ? e.message.slice(0, 200) : "Transaction failed.");
+      const msg = e instanceof Error ? e.message.slice(0, 200) : "Transaction failed.";
+      updateTx(t, { status: "failed", error: msg });
+      setNotice(msg);
+      if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(msg);
     } finally { setBusy(null); }
   };
 
@@ -431,7 +577,10 @@ function Terminal() {
 
   const deposit = async () => {
     const amount = parseFloat(depositInput);
-    if (!amount || amount <= 0) return;
+    if (!amount || amount <= 0) { setMarginError("Enter an amount above 0 SOL first."); return; }
+    if (programDeployed === false) { setMarginError("Program not deployed yet. Deposit opens when the deploy lands."); return; }
+    setLastMarginAction("deposit");
+    setMarginError(null);
     await withProgram(`Deposit ${amount} SOL`, async (prog) => {
       return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).deposit(marketId, new BN(Math.round(amount * LAMPORTS)) as never)
         .accounts({ position: positionPda(marketId, wallet.publicKey!), owner: wallet.publicKey!, systemProgram: SystemProgram.programId } as any)
@@ -446,6 +595,7 @@ function Terminal() {
   };
 
   const openTrade = async () => {
+    if (programDeployed === false) { setNotice(programBlockedNotice); return; }
     if (reduceOnly) {
       if (!position || position.size === 0) { setNotice("Reduce Only is on and you have no open position to reduce. Turn Reduce Only off to open a new trade."); return; }
       await closeTrade();
@@ -460,7 +610,7 @@ function Terminal() {
       if (side === "short" && price < lp) { setNotice(`Mark price ${fmtUsd(price, market.decimals)} is below your limit ${fmtUsd(lp, market.decimals)}, order not placed.`); return; }
     }
     const size = parseFloat(sizeInput);
-    if (!size || size <= 0) return;
+    if (!size || size <= 0) { setNotice("Enter a size above 0 first."); return; }
     const payload = `falcon-perp|market:${marketId}|${side}|size:${Math.round(size * 1e6)}|lev:${lev}|nonce:${Date.now()}`;
     const intent = await signIntent(id, payload);
     setLastIntent(intent);
@@ -481,6 +631,7 @@ function Terminal() {
   };
 
   const closeTrade = async () => {
+    if (programDeployed === false) { setNotice(programBlockedNotice); return; }
     const id = identity;
     if (!id || !registered) { setNotice("Register your Falcon-512 identity first."); return; }
     setTpSl((t) => { const n = { ...t }; delete n[marketId]; return n; });
@@ -499,13 +650,16 @@ function Terminal() {
   };
 
   const withdraw = async () => {
-    const id = identity;
-    if (!id || !registered) { setNotice("Register your Falcon-512 identity first."); return; }
     const amount = parseFloat(withdrawInput);
-    if (!amount || amount <= 0) return;
+    if (!amount || amount <= 0) { setMarginError("Enter an amount above 0 SOL first."); return; }
+    if (programDeployed === false) { setMarginError("Program not deployed yet. Withdraw opens when the deploy lands."); return; }
+    const id = identity;
+    if (!id || !registered) { setMarginError("Register your Falcon-512 identity first."); return; }
     const payload = `falcon-perp|market:${marketId}|withdraw:${Math.round(amount * LAMPORTS)}|nonce:${Date.now()}`;
     const intent = await signIntent(id, payload);
     setLastIntent(intent);
+    setLastMarginAction("withdraw");
+    setMarginError(null);
     await withProgram(`Withdraw ${amount} SOL`, async (prog) => {
       return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).withdraw(
         marketId, new BN(Math.round(amount * LAMPORTS)) as never, [...intent.orderHash] as never, [...intent.signatureHash] as never
@@ -515,8 +669,16 @@ function Terminal() {
     });
   };
 
+  const retryMargin = () => {
+    if (lastMarginAction === "deposit") deposit();
+    else if (lastMarginAction === "withdraw") withdraw();
+  };
+
   const runDrill = async () => {
-    if (!program || !wallet.publicKey) { setDrillResult("Connect a wallet first."); return; }
+    if (!wallet.publicKey) { setDrillResult("Connect a wallet first."); return; }
+    if (programDeployed === false) { setDrillResult("The drill needs the deployed program to reject the withdraw. The program is not on devnet yet, so the drill cannot run right now. It is not a pass or a fail, it is blocked by the deploy."); return; }
+    if (programDeployed !== true) { setDrillResult("The program status could not be confirmed because devnet did not answer, so the drill cannot run right now. It is not a pass or a fail, it is blocked until the program status is known."); return; }
+    if (!program) { setDrillResult("The onchain program failed to load, so the drill cannot run right now."); return; }
     setDrillResult("Running drill, attempting a withdraw with Ed25519 only, no Falcon signature...");
     try {
       await (program.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).withdraw(
@@ -527,8 +689,28 @@ function Terminal() {
       setDrillResult("Drill failed to block, the Ed25519 only withdraw went through. Do not trust this build.");
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      setDrillResult(`Blocked as designed. The program rejected the Ed25519 only withdraw with: ${msg.slice(0, 220)}`);
+      // A missing program or position account, or a network failure, is not
+      // a rejection, it means there was nothing deployed to reject the
+      // withdraw, or devnet could not be reached. Never report that as
+      // "blocked as designed".
+      if (/not found|AccountNotFound|Program .* not found|could not find|failed to fetch|network|timeout|timed out|ERR_/i.test(msg)) {
+        setDrillResult(`The drill could not run, the program or position account was not found on devnet: ${msg.slice(0, 220)}`);
+      } else {
+        setDrillResult(`Blocked as designed. The program rejected the Ed25519 only withdraw with: ${msg.slice(0, 220)}`);
+      }
     }
+  };
+
+  // Offchain Falcon test: sign a test intent in this browser and verify it,
+  // with no wallet and no onchain call. This is what makes the Verify
+  // signature and Negative test buttons reachable before the deploy.
+  const signTestIntent = async () => {
+    const id = await ensureIdentity();
+    if (!id) return;
+    const payload = `falcon-perp|test-intent|market:${marketId}|nonce:${Date.now()}`;
+    const intent = await signIntent(id, payload);
+    setLastIntent(intent);
+    setVerifyResult(intent.valid ? "Test intent signed offchain. Falcon-512 signature valid." : "Test intent signed offchain. Falcon-512 signature INVALID, do not trust this build.");
   };
 
   const negativeTest = () => {
@@ -850,7 +1032,7 @@ function Terminal() {
                       <><span className="font-bold text-zinc-100">Falcon-512 not registered.</span> No Falcon-512 keypair has been created in this browser and registered onchain yet. Create one below to sign orders with Falcon-512 as well as Ed25519. Onchain registration needs the program deployed on devnet, which is still pending, so registration cannot complete onchain until the deploy lands.</>
                     )}
                     {!wallet.publicKey && <span className="mt-1 block">Connect a devnet wallet first.</span>}
-                    {wallet.publicKey && !program && !registered && <span className="mt-1 block text-amber-300">The onchain program is not loaded right now, so the register button below cannot complete onchain. Creating the keypair in this browser still works.</span>}
+                    {wallet.publicKey && programDeployed === false && !registered && <span className="mt-1 block text-amber-300">The onchain program is not deployed on devnet yet, so the register button below cannot complete onchain. Creating the keypair in this browser still works.</span>}
                   </div>
                   <div className="mt-3 flex flex-wrap items-center gap-2">
                     <button onClick={registerFalcon} disabled={!!busy || !wallet.publicKey} className="rounded-md bg-[#AB9FF2] px-4 py-2 text-sm font-bold text-black hover:bg-[#AB9FF2]/90 disabled:opacity-50">
@@ -860,10 +1042,15 @@ function Terminal() {
                       <input type="checkbox" checked={quantumSafe} onChange={(e) => setQuantumSafe(e.target.checked)} className="h-4 w-4 accent-[#AB9FF2]" />
                       Quantum Safe Mode on
                     </label>
-                    <button onClick={runDrill} disabled={!!busy || !quantumSafe} className="rounded-md border border-[#1c2330] bg-white/5 px-4 py-2 text-sm font-semibold hover:bg-white/10 disabled:opacity-50">
+                    <button onClick={runDrill} disabled={!!busy || !quantumSafe} title={!quantumSafe ? "Turn Quantum Safe Mode on to run the drill." : "Run the quantum drill"} className="rounded-md border border-[#1c2330] bg-white/5 px-4 py-2 text-sm font-semibold hover:bg-white/10 disabled:opacity-50">
                       <Zap className="mr-1 inline h-4 w-4" /> Run quantum drill
                     </button>
+                    <button onClick={signTestIntent} className="rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-4 py-2 text-sm font-semibold text-[#AB9FF2] hover:bg-[#AB9FF2]/20">
+                      Sign a test intent offchain
+                    </button>
                   </div>
+                  {!quantumSafe && <p className="mt-2 text-[11px] text-zinc-500">Quantum Safe Mode is off, so the drill button is disabled. Turn it on above to run the drill.</p>}
+                  {!lastIntent && <p className="mt-2 text-[11px] text-zinc-500">No intent signed yet. Sign a test intent offchain to try Verify signature and the negative test without a wallet or a deployed program.</p>}
                   {identity && (
                     <div className="mt-3 font-mono text-xs text-zinc-400">
                       Falcon-512 pubkey {shortHex(toHex(identity.publicKey), 16)} , 897 bytes<br />
@@ -973,6 +1160,7 @@ function Terminal() {
                 {busy ? "Confirming onchain..." : wallet.publicKey ? reduceOnly ? "Close position, Reduce Only, Falcon signed" : `Place Order, ${side === "long" ? "Buy Long" : "Sell Short"}, Falcon signed` : "Connect wallet to trade"}
               </motion.button>
               <p className="mt-1.5 text-[11px] text-zinc-600">Every order is signed twice, Ed25519 for the transaction and Falcon-512 for the order intent.</p>
+              {programDeployed === false && <p className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">Onchain trading is paused until the program deploys on devnet. The order panel, chart, leverage, and Falcon signing all work now, and placing an order will say so instead of failing silently.</p>}
             </section>
 
             <section className="border-b border-[#1c2330] p-3">
@@ -1031,16 +1219,41 @@ function Terminal() {
 
             <section className="p-3">
               <h2 className="mb-2 flex items-center gap-1.5 text-xs font-bold"><Wallet className="h-3.5 w-3.5 text-[#AB9FF2]" /> Margin, {market.symbol}</h2>
+              {programDeployed === false && (
+                <div className="mb-2 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-2 text-[11px] leading-snug text-amber-200">
+                  Program status: not deployed on devnet yet. Deposit and withdraw open when the deploy lands. Deploy wallet balance: {deployBalance !== null ? `${deployBalance.toFixed(2)} SOL` : "loading..."}
+                </div>
+              )}
+              {programDeployed === true && (
+                <div className="mb-2 rounded-md border border-[#00c896]/40 bg-[#00c896]/10 px-2 py-2 text-[11px] leading-snug text-emerald-200">
+                  Program status: deployed on devnet, markets live.
+                </div>
+              )}
+              {programDeployed === null && (
+                <div className="mb-2 rounded-md border border-[#1c2330] bg-white/5 px-2 py-2 text-[11px] leading-snug text-zinc-400">
+                  {programCheckSlow ? "Program status: could not reach devnet to confirm it. Deposit and withdraw will show the real error if you try them." : "Program status: checking devnet..."}
+                </div>
+              )}
               <label className="text-[11px] text-zinc-500">Deposit SOL collateral</label>
               <div className="mb-2 flex gap-2">
                 <input type="number" value={depositInput} onChange={(e) => setDepositInput(e.target.value)} className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 min-h-[44px] font-mono text-sm outline-none focus:border-[#AB9FF2]" />
-                <button onClick={deposit} disabled={!!busy || !wallet.publicKey} className="shrink-0 min-h-[44px] rounded-md bg-[#AB9FF2] px-4 text-sm font-bold text-black disabled:opacity-50">{busy ? "Pending..." : "Deposit"}</button>
+                <button onClick={deposit} disabled={!!busy || !wallet.publicKey || programDeployed === false} className="shrink-0 min-h-[44px] rounded-md bg-[#AB9FF2] px-4 text-sm font-bold text-black disabled:opacity-50">{busy ? "Pending..." : programDeployed === false ? "Deposit, not deployed" : "Deposit"}</button>
               </div>
               <label className="text-[11px] text-zinc-500">Withdraw SOL, needs Falcon signature</label>
               <div className="flex gap-2">
                 <input type="number" value={withdrawInput} onChange={(e) => setWithdrawInput(e.target.value)} className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 min-h-[44px] font-mono text-sm outline-none focus:border-[#AB9FF2]" />
-                <button onClick={withdraw} disabled={!!busy || !wallet.publicKey} className="shrink-0 min-h-[44px] rounded-md border border-[#1c2330] bg-white/5 px-4 text-sm font-semibold disabled:opacity-50">{busy ? "Pending..." : "Withdraw"}</button>
+                <button onClick={withdraw} disabled={!!busy || !wallet.publicKey || programDeployed === false} className="shrink-0 min-h-[44px] rounded-md border border-[#1c2330] bg-white/5 px-4 text-sm font-semibold disabled:opacity-50">{busy ? "Pending..." : programDeployed === false ? "Withdraw, not deployed" : "Withdraw"}</button>
               </div>
+              {!wallet.publicKey && (
+                <p className="mt-2 text-[11px] text-zinc-500">Connect a devnet wallet first, then deposit and withdraw unlock.</p>
+              )}
+              {marginError && (
+                <div className="mt-2 rounded-md border border-[#f6465d]/40 bg-[#f6465d]/10 px-2 py-2 text-[11px] leading-snug text-red-200">
+                  {marginError}{" "}
+                  <button className="font-semibold underline" onClick={retryMargin}>Retry</button>{" "}
+                  <button className="underline" onClick={() => setMarginError(null)}>Dismiss</button>
+                </div>
+              )}
               <p className="mt-2 text-[11px] text-zinc-600">Withdrawals need a Falcon signed intent. In Quantum Safe Mode an Ed25519 only withdrawal is rejected onchain.</p>
               <p className="mt-2 text-[11px] text-zinc-600">Program {shortHex(PROGRAM_ID, 12)}, devnet. Markets are PDAs, one program, three markets.</p>
             </section>

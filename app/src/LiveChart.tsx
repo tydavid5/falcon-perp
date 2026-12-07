@@ -55,6 +55,7 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
   const [legend, setLegend] = useState<{ o: number; h: number; l: number; c: number } | null>(null);
   const [barCount, setBarCount] = useState(0);
   const [magnet, setMagnet] = useState(false);
+  const [crosshairOn, setCrosshairOn] = useState(true);
   const [tool, setTool] = useState<"crosshair" | "trend" | "measure">("crosshair");
   const [chartFailed, setChartFailed] = useState<string | null>(null);
   const safeBars = useMemo(() => sanitizeBars(bars), [bars]);
@@ -77,7 +78,7 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
       height: 320,
       layout: { background: { type: ColorType.Solid, color: "#0a0e14" }, textColor: "#8a93a6", fontSize: 11 },
       grid: { vertLines: { color: "#141a24" }, horzLines: { color: "#141a24" } },
-      crosshair: { mode: magnet ? CrosshairMode.Magnet : CrosshairMode.Normal },
+      crosshair: { mode: !crosshairOn ? CrosshairMode.Hidden : magnet ? CrosshairMode.Magnet : CrosshairMode.Normal },
       rightPriceScale: { borderColor: "#1c2330" },
       timeScale: { borderColor: "#1c2330", timeVisible: true, secondsVisible: false },
       handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
@@ -105,7 +106,7 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
       if (chart) { try { chart.remove(); } catch { /* already torn down */ } }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbol, timeframe, showChart, magnet]);
+  }, [symbol, timeframe, showChart, magnet, crosshairOn]);
 
   useEffect(() => {
     if (!candleRef.current || !volumeRef.current || !showChart) return;
@@ -204,7 +205,7 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
           </div>
           <div className="skeleton flex h-[320px] w-full flex-col items-center justify-center gap-2 px-4 text-center">
             <span className="relative text-sm text-zinc-400">Loading {timeframe} candles for {symbol}...</span>
-            <span className="relative text-xs text-zinc-600">Trying Binance, Binance US, Kraken, then CoinGecko in parallel. The live price above is current while the chart loads.</span>
+            <span className="relative text-xs text-zinc-600">Trying Coinbase, Binance, Kraken, and Bybit in parallel, with CoinGecko history as the fallback. The live price above is current while the chart loads.</span>
           </div>
           <div className="flex flex-wrap justify-between gap-x-4 gap-y-0.5 px-1 pt-1 text-[11px] text-zinc-600">
             <span>Candles from {chartSource}. Mark price from CoinGecko.</span>
@@ -236,7 +237,10 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
   return (
     <div className="flex gap-1">
       <div className="flex shrink-0 flex-col items-center gap-1 border-r border-[#1c2330] pr-1 pt-1" aria-label="Drawing tools">
-        {toolBtn("crosshair", magnet ? "Crosshair, magnet on, click to turn off" : "Crosshair, click to turn magnet on", <Crosshair className="h-4 w-4" />)}
+        <button title={crosshairOn ? "Crosshair on, click to hide it" : "Crosshair off, click to show it"} onClick={() => { setTool("crosshair"); setCrosshairOn((v) => !v); }}
+          className={`flex h-10 w-10 items-center justify-center rounded-md transition-colors sm:h-8 sm:w-8 ${crosshairOn ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"}`}>
+          <Crosshair className="h-4 w-4" />
+        </button>
         <button title="Crosshair magnet" onClick={() => setMagnet((m) => !m)} className={`flex h-10 w-10 items-center justify-center rounded-md text-[10px] font-bold transition-colors sm:h-8 sm:w-8 ${magnet ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5"}`}>MAG</button>
         {toolBtn("trend", "Trend line", <TrendingUp className="h-4 w-4" />, true)}
         {toolBtn("measure", "Measure", <Ruler className="h-4 w-4" />, true)}
