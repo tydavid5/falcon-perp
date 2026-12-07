@@ -58,6 +58,10 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
   const [tool, setTool] = useState<"crosshair" | "trend" | "measure">("crosshair");
   const [chartFailed, setChartFailed] = useState<string | null>(null);
   const safeBars = useMemo(() => sanitizeBars(bars), [bars]);
+  // Cached bars render at once while a fresh fetch runs, so the chart is
+  // never held hostage by a slow source.
+  const hasBars = safeBars.length >= 2;
+  const showChart = status === "live" || (status === "loading" && hasBars);
 
   useEffect(() => {
     setChartFailed(null);
@@ -65,7 +69,7 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
 
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || status !== "live") return;
+    if (!el || !showChart) return;
     let chart: IChartApi | null = null;
     try {
       chart = createChart(el, {
@@ -101,10 +105,10 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
       if (chart) { try { chart.remove(); } catch { /* already torn down */ } }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbol, timeframe, status, magnet]);
+  }, [symbol, timeframe, showChart, magnet]);
 
   useEffect(() => {
-    if (!candleRef.current || !volumeRef.current || status !== "live") return;
+    if (!candleRef.current || !volumeRef.current || !showChart) return;
     if (safeBars.length < 2) return;
     try {
       barsRef.current = safeBars;
@@ -121,12 +125,12 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
       setChartFailed(e instanceof Error ? e.message : "Chart failed to draw the candles");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [safeBars, status]);
+  }, [safeBars, showChart]);
 
   useEffect(() => {
     const series = candleRef.current;
     const vol = volumeRef.current;
-    if (!series || !vol || status !== "live") return;
+    if (!series || !vol || !showChart) return;
     const bars = barsRef.current;
     if (bars.length === 0) return;
     if (!Number.isFinite(livePrice) || livePrice <= 0) return;
@@ -182,15 +186,34 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
 
   const fmt = (v: number) => `$${v.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}`;
 
-  if (status === "loading") {
+  // No candles yet: a skeleton in the same layout as the chart, so the
+  // timeframe tabs and header above are already visible and nothing jumps
+  // when the candles land. The rest of the page never waits on this.
+  if (!hasBars && status !== "unavailable" && !chartFailed) {
     return (
-      <div className="flex h-[340px] flex-col items-center justify-center gap-2 rounded-md border border-[#1c2330] bg-[#0d1117]">
-        <span className="text-sm text-zinc-400">Loading {timeframe} candles for {symbol}, Binance klines first, CoinGecko fallback</span>
-        <span className="text-xs text-zinc-600">Live price above is current while the chart loads.</span>
+      <div className="flex gap-1">
+        <div className="flex shrink-0 flex-col items-center gap-1 border-r border-[#1c2330] pr-1 pt-1" aria-hidden="true">
+          <span className="skeleton h-10 w-10 sm:h-8 sm:w-8" />
+          <span className="skeleton h-10 w-10 sm:h-8 sm:w-8" />
+          <span className="skeleton h-10 w-10 sm:h-8 sm:w-8" />
+          <span className="skeleton h-10 w-10 sm:h-8 sm:w-8" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex h-6 items-center px-1">
+            <span className="skeleton h-3 w-48" />
+          </div>
+          <div className="skeleton flex h-[320px] w-full flex-col items-center justify-center gap-2 px-4 text-center">
+            <span className="relative text-sm text-zinc-400">Loading {timeframe} candles for {symbol}...</span>
+            <span className="relative text-xs text-zinc-600">Trying Binance, Binance US, Kraken, then CoinGecko in parallel. The live price above is current while the chart loads.</span>
+          </div>
+          <div className="flex flex-wrap justify-between gap-x-4 gap-y-0.5 px-1 pt-1 text-[11px] text-zinc-600">
+            <span>Candles from {chartSource}. Mark price from CoinGecko.</span>
+          </div>
+        </div>
       </div>
     );
   }
-  if (status === "unavailable" || bars.length < 2 || chartFailed) {
+  if (status === "unavailable" || chartFailed) {
     return (
       <div className="flex h-[340px] flex-col items-center justify-center gap-2 rounded-md border border-[#1c2330] bg-[#0d1117] text-center">
         <span className="text-sm text-zinc-300">{timeframe} chart unavailable right now.</span>
@@ -205,7 +228,7 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
   const toolBtn = (id: "crosshair" | "trend" | "measure", label: string, icon: React.ReactNode, disabled?: boolean) => (
     <button key={id} title={disabled ? `${label}, not wired yet` : label} disabled={disabled}
       onClick={() => { if (!disabled) setTool(id); }}
-      className={`flex h-8 w-8 items-center justify-center rounded-md transition-colors ${tool === id && !disabled ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"} ${disabled ? "cursor-not-allowed opacity-40" : ""}`}>
+      className={`flex h-10 w-10 items-center justify-center rounded-md transition-colors sm:h-8 sm:w-8 ${tool === id && !disabled ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"} ${disabled ? "cursor-not-allowed opacity-40" : ""}`}>
       {icon}
     </button>
   );
@@ -214,12 +237,12 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
     <div className="flex gap-1">
       <div className="flex shrink-0 flex-col items-center gap-1 border-r border-[#1c2330] pr-1 pt-1" aria-label="Drawing tools">
         {toolBtn("crosshair", magnet ? "Crosshair, magnet on, click to turn off" : "Crosshair, click to turn magnet on", <Crosshair className="h-4 w-4" />)}
-        <button title="Crosshair magnet" onClick={() => setMagnet((m) => !m)} className={`flex h-8 w-8 items-center justify-center rounded-md text-[10px] font-bold transition-colors ${magnet ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5"}`}>MAG</button>
+        <button title="Crosshair magnet" onClick={() => setMagnet((m) => !m)} className={`flex h-10 w-10 items-center justify-center rounded-md text-[10px] font-bold transition-colors sm:h-8 sm:w-8 ${magnet ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5"}`}>MAG</button>
         {toolBtn("trend", "Trend line", <TrendingUp className="h-4 w-4" />, true)}
         {toolBtn("measure", "Measure", <Ruler className="h-4 w-4" />, true)}
-        <button title="Zoom in" onClick={() => zoom(0.8)} className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300"><ZoomIn className="h-4 w-4" /></button>
-        <button title="Zoom out" onClick={() => zoom(1.25)} className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300"><ZoomOut className="h-4 w-4" /></button>
-        <button title="Reset view" onClick={resetView} className="flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300"><RotateCcw className="h-4 w-4" /></button>
+        <button title="Zoom in" onClick={() => zoom(0.8)} className="flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><ZoomIn className="h-4 w-4" /></button>
+        <button title="Zoom out" onClick={() => zoom(1.25)} className="flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><ZoomOut className="h-4 w-4" /></button>
+        <button title="Reset view" onClick={resetView} className="flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><RotateCcw className="h-4 w-4" /></button>
         <span className="mt-1 text-center text-[9px] leading-tight text-zinc-600">Trend and<br />Measure<br />not wired<br />yet</span>
       </div>
       <div className="min-w-0 flex-1">
