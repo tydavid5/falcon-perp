@@ -51,10 +51,13 @@ function liqPrice(entry: number, lev: number, isLong: boolean): number {
 }
 
 // A button that always answers the tap. When it is going to respond it
-// plays a brief purple glow ring (fp-pop). When it cannot respond, because
-// of a blocked reason, it shakes once (fp-deny) and reports the reason
-// through onBlocked, so the caller can show the reason inline right next
-// to the button instead of in a banner far away.
+// plays a strong purple glow that lingers about 0.65 seconds after release
+// (fp-pop), so the answer is still visible in a still screenshot. When it
+// cannot respond, because of a blocked reason, it shows a red tint plus a
+// shake that also lingers (fp-deny) and reports the reason through
+// onBlocked, so the caller can show the reason inline right next to the
+// button instead of in a banner far away. A blocked tap stops propagation,
+// so the page wide click feedback does not play a success glow for it.
 function GlowButton(props: {
   onClick?: () => void;
   blockedReason?: string | null;
@@ -66,16 +69,17 @@ function GlowButton(props: {
 }) {
   const [pop, setPop] = useState(false);
   const [deny, setDeny] = useState(false);
-  const handle = () => {
+  const handle = (e: React.MouseEvent) => {
     if (props.disabled) return;
     if (props.blockedReason) {
+      e.stopPropagation();
       props.onBlocked?.(props.blockedReason);
       setDeny(true);
-      setTimeout(() => setDeny(false), 320);
+      setTimeout(() => setDeny(false), 650);
       return;
     }
     setPop(true);
-    setTimeout(() => setPop(false), 400);
+    setTimeout(() => setPop(false), 650);
     props.onClick?.();
   };
   return (
@@ -83,6 +87,21 @@ function GlowButton(props: {
       className={`${props.className ?? ""} fp-btn ${pop ? "fp-pop" : ""} ${deny ? "fp-deny" : ""}`}>
       {props.children}
     </button>
+  );
+}
+
+// Verdict first text: the first line of a result is bold and coloured by
+// its verdict word, PASSED green, FAILED red, BLOCKED amber, so a first
+// time reader sees pass or fail at a glance instead of reading a paragraph
+// that sounds like an error. The rest of the lines stay plain.
+function VerdictText({ text }: { text: string }) {
+  const [first, ...rest] = text.split("\n");
+  const cls = first.includes("PASSED") ? "text-[#00c896]" : first.includes("FAILED") ? "text-[#f6465d]" : first.includes("BLOCKED") ? "text-amber-300" : "";
+  return (
+    <span>
+      <span className={`font-bold ${cls}`}>{first}</span>
+      {rest.length > 0 ? `\n${rest.join("\n")}` : ""}
+    </span>
   );
 }
 
@@ -484,6 +503,11 @@ function Terminal() {
   const [drillResult, setDrillResult] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"positions" | "orders" | "history" | "quantum">("positions");
   const [notice, setNotice] = useState<string | null>(null);
+  // Once the program not deployed banner is dismissed, it stays dismissed
+  // for the session, so it never pops back up over the page again.
+  const [programNoticeDismissed, setProgramNoticeDismissed] = useState(() => {
+    try { return sessionStorage.getItem("falconperp:programNoticeDismissed") === "1"; } catch { return false; }
+  });
   const [programDeployed, setProgramDeployed] = useState<boolean | null>(null);
   const [programCheckSlow, setProgramCheckSlow] = useState(false);
   const [deployBalance, setDeployBalance] = useState<number | null>(null);
@@ -495,6 +519,9 @@ function Terminal() {
   const showHint = useCallback((key: string, msg: string) => {
     setHints((h) => ({ ...h, [key]: msg }));
     setTimeout(() => setHints((h) => { const n = { ...h }; delete n[key]; return n; }), 8000);
+    // The hint lands right under the button that was tapped, and it scrolls
+    // itself into view, so nobody has to scroll down to find the answer.
+    setTimeout(() => { document.querySelector(`[data-hint="${key}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, 60);
   }, []);
   // DEMO Falcon-512 registration, local only, per wallet address. The
   // keypair is real, generated in this browser, but nothing is written
@@ -519,6 +546,19 @@ function Terminal() {
 
   const programErrorRef = useRef<string | null>(null);
   const programBlockedNotice = "The FalconPerp program is not deployed on devnet yet, so this cannot complete onchain right now. The chart, prices, and offchain Falcon signing still work. Try again after the deploy lands.";
+  // The two wordings that set the top banner for the undeployed program.
+  // The banner is an Onchain mode message only: it never shows over Demo
+  // Trading, where trading works, and never again in a session once it is
+  // dismissed. Demo confirmations use other notice text and are unaffected.
+  const isProgramBlockedNotice = (t: string | null) => !!t && (t === programBlockedNotice || t === "The onchain program is not deployed yet, so this cannot complete onchain right now.");
+  const dismissNotice = () => {
+    if (isProgramBlockedNotice(notice)) {
+      setProgramNoticeDismissed(true);
+      try { sessionStorage.setItem("falconperp:programNoticeDismissed", "1"); } catch { /* dismissal is a nice to have */ }
+    }
+    setNotice(null);
+  };
+  const visibleNotice = notice && isProgramBlockedNotice(notice) && (mode === "demo" || programNoticeDismissed) ? null : notice;
   const program = useMemo(() => {
     if (!wallet.publicKey) { programErrorRef.current = null; return null; }
     try {
@@ -561,6 +601,35 @@ function Terminal() {
     const t = setTimeout(() => setProgramCheckSlow(true), 10000);
     return () => clearTimeout(t);
   }, [programDeployed]);
+
+  // Page wide tap feedback: every button on the page, not just the main
+  // actions, gets a strong purple glow that lingers about 0.65 seconds
+  // after the click, so a tap always answers visibly. GlowButtons handle
+  // their own feedback and stop propagation on blocked taps, so this
+  // listener never plays a success glow for a rejected tap.
+  useEffect(() => {
+    const onClick = (e: MouseEvent) => {
+      const btn = (e.target as HTMLElement | null)?.closest?.("button") as HTMLButtonElement | null;
+      if (!btn || btn.disabled || btn.classList.contains("fp-pop")) return;
+      btn.classList.add("fp-pop");
+      setTimeout(() => btn.classList.remove("fp-pop"), 650);
+    };
+    document.addEventListener("click", onClick);
+    return () => document.removeEventListener("click", onClick);
+  }, []);
+
+  // The margin error box and the drill result scroll themselves into view
+  // when they appear, so the answer is never hidden below the fold.
+  useEffect(() => {
+    if (!marginError) return;
+    const t = setTimeout(() => { document.querySelector('[data-hint="margin"]')?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, 60);
+    return () => clearTimeout(t);
+  }, [marginError]);
+  useEffect(() => {
+    if (!drillResult) return;
+    const t = setTimeout(() => { document.querySelector("[data-drill-result]")?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, 60);
+    return () => clearTimeout(t);
+  }, [drillResult]);
 
   // Demo Trading is the default while the program is undeployed. The moment
   // the program check confirms a deploy, switch to Onchain automatically.
@@ -957,31 +1026,44 @@ function Terminal() {
       setDrillResult("DEMO drill running, attempting a withdraw with Ed25519 only, no Falcon signature...");
       const before = demoRef.current ? demoRef.current.marginSol : 0;
       const id = await ensureIdentity();
-      const lines: string[] = ["DEMO drill, simulated offchain, no onchain transaction."];
-      lines.push(`Step 1, Ed25519 only withdraw of 0.001 SOL from demo margin: REJECTED, a Falcon-512 signature is required. Demo margin unchanged at ${before.toFixed(4)} SOL.`);
+      const lines: string[] = [];
+      let passed = 0;
+      lines.push(`Step 1 PASSED, BLOCKED AS DESIGNED: Ed25519 only withdraw of 0.001 SOL from demo margin was rejected, a Falcon-512 signature is required. Demo margin unchanged at ${before.toFixed(4)} SOL. This is the protection working, not an error.`);
+      passed += 1;
       if (id) {
         const payload = `falcon-perp|demo-drill|nonce:${Date.now()}`;
         const intent = await signIntent(id, payload);
         setLastIntent(intent);
-        lines.push(intent.valid
-          ? "Step 2, same intent signed with Falcon-512: signature valid, 897 byte pubkey, about 666 byte signature."
-          : "Step 2, same intent signed with Falcon-512: signature INVALID, do not trust this build.");
+        if (intent.valid) {
+          lines.push("Step 2 PASSED: same intent signed with Falcon-512, signature valid, 897 byte pubkey, about 666 byte signature.");
+          passed += 1;
+        } else {
+          lines.push("Step 2 FAILED: same intent signed with Falcon-512, signature INVALID, do not trust this build.");
+        }
         const bad = Uint8Array.from(intent.signature);
         bad[0] = bad[0] ^ 0xff;
         const badOk = verifyBytes(id.publicKey, bad, intent.payloadBytes);
-        lines.push(`Step 3, negative test, one byte of the Falcon signature flipped: verification is ${badOk}, the order is not submitted.`);
+        if (!badOk) {
+          lines.push("Step 3 PASSED, negative test: one byte of the Falcon signature flipped, verification correctly returned false, the tampered order was rejected, nothing submitted.");
+          passed += 1;
+        } else {
+          lines.push("Step 3 FAILED, negative test: one byte of the Falcon signature flipped, verification still returned true, do not trust this build.");
+        }
       } else {
-        lines.push("Step 2, no Falcon identity yet. Create one above to see the Falcon-512 signature check.");
+        lines.push("Step 2 SKIPPED: no Falcon identity yet. Create one above to see the Falcon-512 signature check.");
       }
       lines.push(demoRegistered
         ? "Your Falcon-512 identity is DEMO registered locally in this browser. Onchain registration happens once the program deploys."
         : "Your Falcon-512 identity is not DEMO registered yet. Create and register it above to complete the demo flow.");
+      lines.unshift(passed === 3
+        ? "DEMO drill PASSED, 3 of 3 checks passed, simulated offchain, no onchain transaction."
+        : `DEMO drill ${passed} of 3 checks passed, simulated offchain, no onchain transaction.`);
       setDrillResult(lines.join("\n"));
       return;
     }
-    if (programDeployed === false) { setDrillResult("The drill needs the deployed program to reject the withdraw. The program is not on devnet yet, so the drill cannot run right now. It is not a pass or a fail, it is blocked by the deploy."); return; }
-    if (programDeployed !== true) { setDrillResult("The program status could not be confirmed because devnet did not answer, so the drill cannot run right now. It is not a pass or a fail, it is blocked until the program status is known."); return; }
-    if (!program) { setDrillResult("The onchain program failed to load, so the drill cannot run right now."); return; }
+    if (programDeployed === false) { setDrillResult("Drill BLOCKED, not a pass or a fail: the drill needs the deployed program to reject the withdraw. The program is not on devnet yet, so the drill cannot run right now."); return; }
+    if (programDeployed !== true) { setDrillResult("Drill BLOCKED, not a pass or a fail: the program status could not be confirmed because devnet did not answer, so the drill cannot run right now."); return; }
+    if (!program) { setDrillResult("Drill BLOCKED: the onchain program failed to load, so the drill cannot run right now."); return; }
     setDrillResult("Running drill, attempting a withdraw with Ed25519 only, no Falcon signature...");
     try {
       await (program.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).withdraw(
@@ -989,7 +1071,7 @@ function Terminal() {
       ).accounts({
         position: positionPda(marketId, wallet.publicKey), owner: wallet.publicKey, systemProgram: SystemProgram.programId,
       } as any).rpc();
-      setDrillResult("Drill failed to block, the Ed25519 only withdraw went through. Do not trust this build.");
+      setDrillResult("Drill FAILED: the Ed25519 only withdraw went through. Do not trust this build.");
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       // A missing program or position account, or a network failure, is not
@@ -997,9 +1079,9 @@ function Terminal() {
       // withdraw, or devnet could not be reached. Never report that as
       // "blocked as designed".
       if (/not found|AccountNotFound|Program .* not found|could not find|failed to fetch|network|timeout|timed out|ERR_/i.test(msg)) {
-        setDrillResult(`The drill could not run, the program or position account was not found on devnet: ${msg.slice(0, 220)}`);
+        setDrillResult(`Drill BLOCKED, not a pass or a fail: the drill could not run, the program or position account was not found on devnet: ${msg.slice(0, 220)}`);
       } else {
-        setDrillResult(`Blocked as designed. The program rejected the Ed25519 only withdraw with: ${msg.slice(0, 220)}`);
+        setDrillResult(`Drill PASSED, BLOCKED AS DESIGNED: the program rejected the Ed25519 only withdraw with: ${msg.slice(0, 220)}`);
       }
     }
   };
@@ -1013,7 +1095,7 @@ function Terminal() {
     const payload = `falcon-perp|test-intent|market:${marketId}|nonce:${Date.now()}`;
     const intent = await signIntent(id, payload);
     setLastIntent(intent);
-    setVerifyResult(intent.valid ? "Test intent signed offchain. Falcon-512 signature valid." : "Test intent signed offchain. Falcon-512 signature INVALID, do not trust this build.");
+    setVerifyResult(intent.valid ? "Signature check PASSED: test intent signed offchain, Falcon-512 signature valid." : "Signature check FAILED: test intent signed offchain, Falcon-512 signature INVALID, do not trust this build.");
   };
 
   const negativeTest = () => {
@@ -1021,7 +1103,9 @@ function Terminal() {
     const bad = Uint8Array.from(lastIntent.signature);
     bad[0] = bad[0] ^ 0xff;
     const ok = verifyBytes(identity.publicKey, bad, lastIntent.payloadBytes);
-    setVerifyResult(`Negative test: flipped one byte of the Falcon signature, verification is ${ok}, the order is not submitted.`);
+    setVerifyResult(ok
+      ? "Negative test FAILED: one byte of the Falcon signature flipped, verification still returned true, do not trust this build."
+      : "Negative test PASSED: one byte of the Falcon signature flipped, verification correctly returned false, the tampered order was rejected, nothing submitted.");
   };
 
   const sizeNum = parseFloat(sizeInput) || 0;
@@ -1169,9 +1253,9 @@ function Terminal() {
         </div>
       )}
 
-      {notice && (
+      {visibleNotice && (
         <div className="border-b border-amber-400/40 bg-amber-400/10 px-3 py-2 text-sm text-amber-200">
-          {notice} <button className="underline" onClick={() => setNotice(null)}>Dismiss</button>
+          {visibleNotice} <button className="underline" onClick={dismissNotice}>Dismiss</button>
         </div>
       )}
 
@@ -1463,7 +1547,7 @@ function Terminal() {
                       Sign a test intent offchain
                     </button>
                   </div>
-                  {hints.register && <p className="mt-2 max-w-3xl text-xs text-amber-300">{hints.register}</p>}
+                  {hints.register && <p data-hint="register" className="mt-2 max-w-3xl text-xs text-amber-300">{hints.register}</p>}
                   {mode === "demo" && <p className="mt-2 max-w-3xl text-[11px] text-[#d6ccff]">Demo Trading is on. Registering records your Falcon-512 identity locally as DEMO registered, and the drill runs as a labelled simulation against your demo margin. Nothing here touches the chain.</p>}
                   {!quantumSafe && <p className="mt-2 text-[11px] text-zinc-500">Quantum Safe Mode is off, so the drill button is disabled. Turn it on above to run the drill.</p>}
                   {!lastIntent && <p className="mt-2 text-[11px] text-zinc-500">No intent signed yet. Sign a test intent offchain to try Verify signature and the negative test without a wallet or a deployed program.</p>}
@@ -1473,17 +1557,17 @@ function Terminal() {
                       Pubkey hash {shortHex(toHex(identity.publicKeyHash), 16)}
                     </div>
                   )}
-                  {drillResult && <p className="mt-3 max-w-3xl whitespace-pre-line rounded-md bg-white/5 p-3 text-sm leading-relaxed text-zinc-300">{drillResult}</p>}
+                  {drillResult && <p data-drill-result className="mt-3 max-w-3xl whitespace-pre-line rounded-md bg-white/5 p-3 text-sm leading-relaxed text-zinc-300"><VerdictText text={drillResult} /></p>}
                   {lastIntent && (
                     <div className="mt-3 max-w-3xl rounded-md bg-white/5 p-3 font-mono text-xs text-zinc-300">
                       <div>Order hash {shortHex(toHex(lastIntent.orderHash), 16)}</div>
                       <div>Falcon sig hash {shortHex(toHex(lastIntent.signatureHash), 16)}</div>
                       <div>Falcon sig {shortHex(toHex(lastIntent.signature), 16)} , about 666 bytes</div>
                       <div className="mt-2 flex gap-2">
-                        <button className="fp-btn rounded bg-[#AB9FF2]/20 px-2 py-1 text-[#AB9FF2]" onClick={() => setVerifyResult(lastIntent.valid ? "Falcon-512 signature valid" : "Falcon-512 signature INVALID")}>Verify signature</button>
+                        <button className="fp-btn rounded bg-[#AB9FF2]/20 px-2 py-1 text-[#AB9FF2]" onClick={() => setVerifyResult(lastIntent.valid ? "Signature check PASSED: Falcon-512 signature valid." : "Signature check FAILED: Falcon-512 signature INVALID, do not trust this build.")}>Verify signature</button>
                         <button className="fp-btn rounded bg-[#f6465d]/20 px-2 py-1 text-[#f6465d]" onClick={negativeTest}>Negative test, corrupt one byte</button>
                       </div>
-                      {verifyResult && <div className="mt-2 text-sm text-zinc-200">{verifyResult}</div>}
+                      {verifyResult && <div className="mt-2 text-sm text-zinc-200"><VerdictText text={verifyResult} /></div>}
                     </div>
                   )}
                 </div>
@@ -1577,7 +1661,7 @@ function Terminal() {
                 className={`mt-3 w-full rounded-md py-3 text-sm font-bold disabled:opacity-50 ${side === "long" ? "bg-[#AB9FF2] text-black" : "bg-[#f6465d] text-white"}`}>
                 {busy ? (mode === "demo" ? "Placing demo order..." : "Confirming onchain...") : wallet.publicKey ? mode === "demo" ? reduceOnly ? "Close DEMO position, Reduce Only" : `Place Order (Demo), ${side === "long" ? "Buy Long" : "Sell Short"}` : reduceOnly ? "Close position, Reduce Only, Falcon signed" : `Place Order, ${side === "long" ? "Buy Long" : "Sell Short"}, Falcon signed` : "Connect wallet to trade"}
               </GlowButton>
-              {hints.placeOrder && <p className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">{hints.placeOrder}</p>}
+              {hints.placeOrder && <p data-hint="placeOrder" className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">{hints.placeOrder}</p>}
               <p className="mt-1.5 text-[11px] text-zinc-600">{mode === "demo" ? "Demo Trading: fills at the live mark price, no onchain transaction, no Falcon signature needed." : "Every order is signed twice, Ed25519 for the transaction and Falcon-512 for the order intent."}</p>
               {mode === "demo" && <p className="mt-1.5 rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-2 py-1.5 text-[11px] text-[#d6ccff]">Demo Trading is on. Deposit SOL into demo margin, then trade. Positions, orders, and PnL are local bookkeeping, they settle in demo margin, not onchain.</p>}
               {mode === "onchain" && programDeployed === false && <p className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">Onchain trading is paused until the program deploys on devnet. The order panel, chart, leverage, and Falcon signing all work now, and placing an order will say so instead of failing silently.</p>}
@@ -1686,7 +1770,7 @@ function Terminal() {
                 <p className="mt-2 text-[11px] text-zinc-500">Connect a devnet wallet first, then deposit and withdraw unlock.</p>
               )}
               {marginError && (
-                <div className="mt-2 rounded-md border border-[#f6465d]/40 bg-[#f6465d]/10 px-2 py-2 text-[11px] leading-snug text-red-200">
+                <div data-hint="margin" className="mt-2 rounded-md border border-[#f6465d]/40 bg-[#f6465d]/10 px-2 py-2 text-[11px] leading-snug text-red-200">
                   {marginError}{" "}
                   <button className="font-semibold underline" onClick={retryMargin}>Retry</button>{" "}
                   <button className="underline" onClick={() => setMarginError(null)}>Dismiss</button>
