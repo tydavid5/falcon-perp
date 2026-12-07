@@ -58,6 +58,9 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
   const [crosshairOn, setCrosshairOn] = useState(true);
   const [tool, setTool] = useState<"crosshair" | "trend" | "measure">("crosshair");
   const [chartFailed, setChartFailed] = useState<string | null>(null);
+  // Inline note for toolbar buttons that are not wired yet, shown right
+  // under the toolbar instead of leaving a dead button with no answer.
+  const [toolHint, setToolHint] = useState<string | null>(null);
   const safeBars = useMemo(() => sanitizeBars(bars), [bars]);
   // Cached bars render at once while a fresh fetch runs, so the chart is
   // never held hostage by a slow source.
@@ -221,15 +224,15 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
         <span className="max-w-md text-xs text-zinc-500">
           {chartFailed || chartError || "Binance, Kraken, and CoinGecko all failed to return candles. The live price above is current. The chart returns on the next refresh."}
         </span>
-        <button onClick={() => { setChartFailed(null); onRetry(); }} className="rounded-md bg-[#AB9FF2]/20 px-3 py-1 text-xs font-semibold text-[#AB9FF2]">Retry chart</button>
+        <button onClick={() => { setChartFailed(null); onRetry(); }} className="fp-btn rounded-md bg-[#AB9FF2]/20 px-3 py-1 text-xs font-semibold text-[#AB9FF2]">Retry chart</button>
       </div>
     );
   }
 
   const toolBtn = (id: "crosshair" | "trend" | "measure", label: string, icon: React.ReactNode, disabled?: boolean) => (
-    <button key={id} title={disabled ? `${label}, not wired yet` : label} disabled={disabled}
-      onClick={() => { if (!disabled) setTool(id); }}
-      className={`flex h-10 w-10 items-center justify-center rounded-md transition-colors sm:h-8 sm:w-8 ${tool === id && !disabled ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"} ${disabled ? "cursor-not-allowed opacity-40" : ""}`}>
+    <button key={id} title={disabled ? `${label}, not wired yet, tap for details` : label}
+      onClick={() => { if (disabled) { setToolHint(`${label} is not wired yet, the chart still pans, zooms, and follows the crosshair.`); return; } setToolHint(null); setTool(id); }}
+      className={`fp-btn flex h-10 w-10 items-center justify-center rounded-md transition-colors sm:h-8 sm:w-8 ${tool === id && !disabled ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"} ${disabled ? "opacity-40" : ""}`}>
       {icon}
     </button>
   );
@@ -237,17 +240,18 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
   return (
     <div className="flex gap-1">
       <div className="flex shrink-0 flex-col items-center gap-1 border-r border-[#1c2330] pr-1 pt-1" aria-label="Drawing tools">
-        <button title={crosshairOn ? "Crosshair on, click to hide it" : "Crosshair off, click to show it"} onClick={() => { setTool("crosshair"); setCrosshairOn((v) => !v); }}
-          className={`flex h-10 w-10 items-center justify-center rounded-md transition-colors sm:h-8 sm:w-8 ${crosshairOn ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"}`}>
+        <button title={crosshairOn ? "Crosshair on, click to hide it" : "Crosshair off, click to show it"} onClick={() => { setToolHint(null); setTool("crosshair"); setCrosshairOn((v) => !v); }}
+          className={`fp-btn flex h-10 w-10 items-center justify-center rounded-md transition-colors sm:h-8 sm:w-8 ${crosshairOn ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"}`}>
           <Crosshair className="h-4 w-4" />
         </button>
-        <button title="Crosshair magnet" onClick={() => setMagnet((m) => !m)} className={`flex h-10 w-10 items-center justify-center rounded-md text-[10px] font-bold transition-colors sm:h-8 sm:w-8 ${magnet ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5"}`}>MAG</button>
+        <button title="Crosshair magnet" onClick={() => { setToolHint(null); setMagnet((m) => !m); }} className={`fp-btn flex h-10 w-10 items-center justify-center rounded-md text-[10px] font-bold transition-colors sm:h-8 sm:w-8 ${magnet ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5"}`}>MAG</button>
         {toolBtn("trend", "Trend line", <TrendingUp className="h-4 w-4" />, true)}
         {toolBtn("measure", "Measure", <Ruler className="h-4 w-4" />, true)}
-        <button title="Zoom in" onClick={() => zoom(0.8)} className="flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><ZoomIn className="h-4 w-4" /></button>
-        <button title="Zoom out" onClick={() => zoom(1.25)} className="flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><ZoomOut className="h-4 w-4" /></button>
-        <button title="Reset view" onClick={resetView} className="flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><RotateCcw className="h-4 w-4" /></button>
+        <button title="Zoom in" onClick={() => zoom(0.8)} className="fp-btn flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><ZoomIn className="h-4 w-4" /></button>
+        <button title="Zoom out" onClick={() => zoom(1.25)} className="fp-btn flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><ZoomOut className="h-4 w-4" /></button>
+        <button title="Reset view" onClick={resetView} className="fp-btn flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><RotateCcw className="h-4 w-4" /></button>
         <span className="mt-1 text-center text-[9px] leading-tight text-zinc-600">Trend and<br />Measure<br />not wired<br />yet</span>
+        {toolHint && <span className="mt-1 max-w-[76px] text-center text-[9px] leading-tight text-amber-300">{toolHint}</span>}
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex h-6 items-center gap-3 px-1 font-mono text-[11px] text-zinc-400">

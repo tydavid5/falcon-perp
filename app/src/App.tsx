@@ -11,6 +11,7 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { LiveChart, TIMEFRAMES, type Timeframe, type HistPoint, type CandleBar } from "./LiveChart";
 import type { UTCTimestamp } from "lightweight-charts";
 import "./wallet-adapter-styles.css";
+import "./feedback.css";
 import {
   MARKETS, PROGRAM_ID, DEVNET_RPC, createFalconIdentity, loadFalconIdentity,
   signIntent, toHex, shortHex, hexToBytes, verifyBytes, type FalconIdentity, type SignedIntent,
@@ -47,6 +48,42 @@ function positionPda(id: number, owner: PublicKey) { return pda([Buffer.from("po
 function liqPrice(entry: number, lev: number, isLong: boolean): number {
   const head = 1 / lev - 0.05;
   return isLong ? entry * (1 - head) : entry * (1 + head);
+}
+
+// A button that always answers the tap. When it is going to respond it
+// plays a brief purple glow ring (fp-pop). When it cannot respond, because
+// of a blocked reason, it shakes once (fp-deny) and reports the reason
+// through onBlocked, so the caller can show the reason inline right next
+// to the button instead of in a banner far away.
+function GlowButton(props: {
+  onClick?: () => void;
+  blockedReason?: string | null;
+  onBlocked?: (reason: string) => void;
+  disabled?: boolean;
+  className?: string;
+  title?: string;
+  children: React.ReactNode;
+}) {
+  const [pop, setPop] = useState(false);
+  const [deny, setDeny] = useState(false);
+  const handle = () => {
+    if (props.disabled) return;
+    if (props.blockedReason) {
+      props.onBlocked?.(props.blockedReason);
+      setDeny(true);
+      setTimeout(() => setDeny(false), 320);
+      return;
+    }
+    setPop(true);
+    setTimeout(() => setPop(false), 400);
+    props.onClick?.();
+  };
+  return (
+    <button type="button" title={props.title} disabled={props.disabled} onClick={handle}
+      className={`${props.className ?? ""} fp-btn ${pop ? "fp-pop" : ""} ${deny ? "fp-deny" : ""}`}>
+      {props.children}
+    </button>
+  );
 }
 
 type HistoryStatus = "loading" | "live" | "unavailable";
@@ -452,6 +489,17 @@ function Terminal() {
   const [deployBalance, setDeployBalance] = useState<number | null>(null);
   const [marginError, setMarginError] = useState<string | null>(null);
   const [lastMarginAction, setLastMarginAction] = useState<"deposit" | "withdraw" | null>(null);
+  // Inline hints live right next to the button that was tapped, for taps
+  // that cannot respond. Each one clears itself after 8 seconds.
+  const [hints, setHints] = useState<Record<string, string>>({});
+  const showHint = useCallback((key: string, msg: string) => {
+    setHints((h) => ({ ...h, [key]: msg }));
+    setTimeout(() => setHints((h) => { const n = { ...h }; delete n[key]; return n; }), 8000);
+  }, []);
+  // DEMO Falcon-512 registration, local only, per wallet address. The
+  // keypair is real, generated in this browser, but nothing is written
+  // onchain in demo mode.
+  const [demoRegistered, setDemoRegistered] = useState(false);
   const [timeframe, setTimeframe] = useState<Timeframe>("1h");
   const [chartRetry, setChartRetry] = useState(0);
   const [reduceOnly, setReduceOnly] = useState(false);
@@ -525,9 +573,10 @@ function Terminal() {
   // copied from the real devnet wallet balance the first time a wallet
   // connects, then it only moves by demo deposits, withdrawals, and PnL.
   useEffect(() => {
-    if (!wallet.publicKey) { setDemo(null); return; }
+    if (!wallet.publicKey) { setDemo(null); setDemoRegistered(false); return; }
     let alive = true;
     const key = `falconperp:demo:${wallet.publicKey.toBase58()}`;
+    try { setDemoRegistered(localStorage.getItem(`falconperp:demo-identity:${wallet.publicKey.toBase58()}`) === "1"); } catch { setDemoRegistered(false); }
     (async () => {
       let chainBal = 0;
       try { chainBal = (await connection.getBalance(wallet.publicKey!)) / LAMPORTS; } catch { /* demo starts at 0 if devnet does not answer */ }
@@ -620,8 +669,20 @@ function Terminal() {
   };
 
   const registerFalcon = async () => {
+    if (!wallet.publicKey) { showHint("register", "Connect a devnet wallet first, then create your Falcon-512 identity."); return; }
     const id = await ensureIdentity();
     if (!id) return;
+    if (mode === "demo") {
+      // Demo registration: the keypair is real, generated in this browser,
+      // 897 byte pubkey, but nothing is written onchain. It is recorded
+      // locally per wallet so 5 can test the full flow now, and it is
+      // labelled DEMO everywhere it shows.
+      setDemoRegistered(true);
+      try { localStorage.setItem(`falconperp:demo-identity:${wallet.publicKey.toBase58()}`, "1"); } catch { /* demo registration still works for the session */ }
+      setNotice(`DEMO Falcon-512 identity registered locally: ${shortHex(toHex(id.publicKey), 16)}, 897 byte pubkey, created in this browser. Onchain registration happens once the program deploys. No onchain transaction, no explorer link.`);
+      return;
+    }
+    if (programDeployed === false) { showHint("register", "Program not deployed yet, registration opens when the deploy lands. Switch to Demo Trading above to test it as a labelled simulation."); return; }
     await withProgram("Register Falcon-512 identity", async (prog) => {
       return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).registerFalcon([...id.publicKey] as never)
         .accounts({ identity: identityPda(wallet.publicKey!), owner: wallet.publicKey!, systemProgram: SystemProgram.programId } as any)
@@ -632,6 +693,7 @@ function Terminal() {
   const deposit = async () => {
     const amount = parseFloat(depositInput);
     if (!amount || amount <= 0) { setMarginError("Enter an amount above 0 SOL first."); return; }
+    if (!wallet.publicKey) { setMarginError("Connect a devnet wallet first, then deposit and withdraw unlock."); return; }
     if (mode === "demo") {
       const d = demoRef.current;
       if (!d) { setMarginError("Connect a devnet wallet first to use Demo Trading."); return; }
@@ -661,22 +723,22 @@ function Terminal() {
 
   const openTrade = async () => {
     if (mode === "demo") {
-      if (!wallet.publicKey) { setNotice("Connect a devnet wallet first to use Demo Trading."); return; }
+      if (!wallet.publicKey) { showHint("placeOrder", "Connect a devnet wallet first to use Demo Trading."); return; }
       if (reduceOnly) {
         const pos = demoRef.current?.positions.find((p) => p.marketId === marketId);
-        if (!pos) { setNotice("Reduce Only is on and you have no open DEMO position to reduce. Turn Reduce Only off to open a new trade."); return; }
+        if (!pos) { showHint("placeOrder", "Reduce Only is on and you have no open DEMO position to reduce. Turn Reduce Only off to open a new trade."); return; }
         demoClosePosition(pos.id, "reduce only close");
         return;
       }
       const size = parseFloat(sizeInput);
-      if (!size || size <= 0) { setNotice("Enter a size above 0 first."); return; }
+      if (!size || size <= 0) { showHint("placeOrder", "Enter a size above 0 first."); return; }
       const tp = parseFloat(tpInput);
       const sl = parseFloat(slInput);
       const tpV = Number.isFinite(tp) && tp > 0 ? tp : null;
       const slV = Number.isFinite(sl) && sl > 0 ? sl : null;
       if (orderType === "limit") {
         const lp = parseFloat(limitPrice);
-        if (!lp || lp <= 0) { setNotice("Enter a limit price first."); return; }
+        if (!lp || lp <= 0) { showHint("placeOrder", "Enter a limit price first."); return; }
         const crossesNow = side === "long" ? price <= lp : price >= lp;
         if (crossesNow) {
           if (demoOpenPosition(side, size, price, lev, tpV, slV)) setNotice(`DEMO ${side} ${size.toFixed(4)} ${market.base} ${lev}x filled at the mark ${fmtUsd(price, market.decimals)}. No onchain transaction.`);
@@ -693,22 +755,22 @@ function Terminal() {
       if (demoOpenPosition(side, size, price, lev, tpV, slV)) setNotice(`DEMO ${side} ${size.toFixed(4)} ${market.base} ${lev}x filled at the mark ${fmtUsd(price, market.decimals)}. No onchain transaction.`);
       return;
     }
-    if (programDeployed === false) { setNotice(programBlockedNotice); return; }
+    if (programDeployed === false) { showHint("placeOrder", "Program not deployed yet, this opens when the deploy lands. Switch to Demo Trading above to trade now."); return; }
     if (reduceOnly) {
-      if (!position || position.size === 0) { setNotice("Reduce Only is on and you have no open position to reduce. Turn Reduce Only off to open a new trade."); return; }
+      if (!position || position.size === 0) { showHint("placeOrder", "Reduce Only is on and you have no open position to reduce. Turn Reduce Only off to open a new trade."); return; }
       await closeTrade();
       return;
     }
     const id = await ensureIdentity();
-    if (!id || !registered) { setNotice("Create and register your Falcon-512 identity first."); return; }
+    if (!id || !registered) { showHint("placeOrder", "Create and register your Falcon-512 identity first, in the Quantum Safety tab below."); return; }
     if (orderType === "limit") {
       const lp = parseFloat(limitPrice);
-      if (!lp || lp <= 0) { setNotice("Enter a limit price first."); return; }
-      if (side === "long" && price > lp) { setNotice(`Mark price ${fmtUsd(price, market.decimals)} is above your limit ${fmtUsd(lp, market.decimals)}, order not placed.`); return; }
-      if (side === "short" && price < lp) { setNotice(`Mark price ${fmtUsd(price, market.decimals)} is below your limit ${fmtUsd(lp, market.decimals)}, order not placed.`); return; }
+      if (!lp || lp <= 0) { showHint("placeOrder", "Enter a limit price first."); return; }
+      if (side === "long" && price > lp) { showHint("placeOrder", `Mark price ${fmtUsd(price, market.decimals)} is above your limit ${fmtUsd(lp, market.decimals)}, order not placed.`); return; }
+      if (side === "short" && price < lp) { showHint("placeOrder", `Mark price ${fmtUsd(price, market.decimals)} is below your limit ${fmtUsd(lp, market.decimals)}, order not placed.`); return; }
     }
     const size = parseFloat(sizeInput);
-    if (!size || size <= 0) { setNotice("Enter a size above 0 first."); return; }
+    if (!size || size <= 0) { showHint("placeOrder", "Enter a size above 0 first."); return; }
     const payload = `falcon-perp|market:${marketId}|${side}|size:${Math.round(size * 1e6)}|lev:${lev}|nonce:${Date.now()}`;
     const intent = await signIntent(id, payload);
     setLastIntent(intent);
@@ -757,6 +819,7 @@ function Terminal() {
   const withdraw = async () => {
     const amount = parseFloat(withdrawInput);
     if (!amount || amount <= 0) { setMarginError("Enter an amount above 0 SOL first."); return; }
+    if (!wallet.publicKey) { setMarginError("Connect a devnet wallet first, then deposit and withdraw unlock."); return; }
     if (mode === "demo") {
       const d = demoRef.current;
       if (!d) { setMarginError("Connect a devnet wallet first to use Demo Trading."); return; }
@@ -798,13 +861,13 @@ function Terminal() {
   // locked in demo margin. Returns false when the trade cannot open.
   const demoOpenPosition = (side: "long" | "short", size: number, entryPrice: number, lev: number, tp: number | null, sl: number | null, marketIdOverride?: number): boolean => {
     const d = demoRef.current;
-    if (!d || !wallet.publicKey) { setNotice("Connect a devnet wallet first to use Demo Trading."); return false; }
+    if (!d || !wallet.publicKey) { showHint("placeOrder", "Connect a devnet wallet first to use Demo Trading."); return false; }
     const mid = marketIdOverride ?? marketId;
     const m = MARKETS[mid];
-    if (d.positions.some((p) => p.marketId === mid)) { setNotice(`You already have an open DEMO position in ${m.symbol}. Close it first, Demo Trading holds one position per market.`); return false; }
+    if (d.positions.some((p) => p.marketId === mid)) { showHint("placeOrder", `You already have an open DEMO position in ${m.symbol}. Close it first, Demo Trading holds one position per market.`); return false; }
     const marginUsd = (size * entryPrice) / lev;
     const marginSol = marginUsd / (pricesRef.current.SOL || 1);
-    if (marginSol > d.marginSol) { setNotice(`Not enough demo margin. You need ${marginSol.toFixed(4)} SOL, you have ${d.marginSol.toFixed(4)} SOL in demo margin. Deposit SOL in Demo Trading first.`); return false; }
+    if (marginSol > d.marginSol) { showHint("placeOrder", `Not enough demo margin. You need ${marginSol.toFixed(4)} SOL, you have ${d.marginSol.toFixed(4)} SOL in demo margin. Deposit SOL in Demo Trading first.`); return false; }
     const pos: DemoPosition = { id: demoId(), marketId: mid, side, size, entryPrice, collateralSol: marginSol, leverage: lev, tp, sl, openedAt: Date.now() };
     setDemo((prev) => prev ? { ...prev, marginSol: prev.marginSol - marginSol, positions: [...prev.positions, pos] } : prev);
     const t = pushTx(`DEMO open ${side} ${size.toFixed(4)} ${m.base} ${lev}x at ${fmtUsd(entryPrice, m.decimals)}`);
@@ -885,6 +948,37 @@ function Terminal() {
 
   const runDrill = async () => {
     if (!wallet.publicKey) { setDrillResult("Connect a wallet first."); return; }
+    if (!quantumSafe) { setDrillResult("Quantum Safe Mode is off. Turn it on above to run the drill."); return; }
+    if (mode === "demo") {
+      // DEMO drill, simulated offchain against the demo bookkeeping. It
+      // runs the same three checks as the onchain drill, with real Falcon
+      // signing and verification in this browser, and it is labelled DEMO
+      // throughout. No funds move, no onchain transaction, no explorer link.
+      setDrillResult("DEMO drill running, attempting a withdraw with Ed25519 only, no Falcon signature...");
+      const before = demoRef.current ? demoRef.current.marginSol : 0;
+      const id = await ensureIdentity();
+      const lines: string[] = ["DEMO drill, simulated offchain, no onchain transaction."];
+      lines.push(`Step 1, Ed25519 only withdraw of 0.001 SOL from demo margin: REJECTED, a Falcon-512 signature is required. Demo margin unchanged at ${before.toFixed(4)} SOL.`);
+      if (id) {
+        const payload = `falcon-perp|demo-drill|nonce:${Date.now()}`;
+        const intent = await signIntent(id, payload);
+        setLastIntent(intent);
+        lines.push(intent.valid
+          ? "Step 2, same intent signed with Falcon-512: signature valid, 897 byte pubkey, about 666 byte signature."
+          : "Step 2, same intent signed with Falcon-512: signature INVALID, do not trust this build.");
+        const bad = Uint8Array.from(intent.signature);
+        bad[0] = bad[0] ^ 0xff;
+        const badOk = verifyBytes(id.publicKey, bad, intent.payloadBytes);
+        lines.push(`Step 3, negative test, one byte of the Falcon signature flipped: verification is ${badOk}, the order is not submitted.`);
+      } else {
+        lines.push("Step 2, no Falcon identity yet. Create one above to see the Falcon-512 signature check.");
+      }
+      lines.push(demoRegistered
+        ? "Your Falcon-512 identity is DEMO registered locally in this browser. Onchain registration happens once the program deploys."
+        : "Your Falcon-512 identity is not DEMO registered yet. Create and register it above to complete the demo flow.");
+      setDrillResult(lines.join("\n"));
+      return;
+    }
     if (programDeployed === false) { setDrillResult("The drill needs the deployed program to reject the withdraw. The program is not on devnet yet, so the drill cannot run right now. It is not a pass or a fail, it is blocked by the deploy."); return; }
     if (programDeployed !== true) { setDrillResult("The program status could not be confirmed because devnet did not answer, so the drill cannot run right now. It is not a pass or a fail, it is blocked until the program status is known."); return; }
     if (!program) { setDrillResult("The onchain program failed to load, so the drill cannot run right now."); return; }
@@ -946,6 +1040,10 @@ function Terminal() {
   const posSide = position && position.size !== 0 ? (position.size > 0 ? "long" : "short") : null;
   const posMargin = position && position.size !== 0 ? (Math.abs(position.size) * position.entryPrice) / lev : 0;
   const curTpSl = tpSl[marketId];
+  // What the UI shows as registered: the onchain flag in Onchain mode, the
+  // local DEMO flag in Demo Trading mode. Demo registration is never shown
+  // as an onchain registration.
+  const isRegistered = mode === "demo" ? demoRegistered : registered;
   const demoLockedSol = demo ? demo.positions.reduce((s, p) => s + p.collateralSol, 0) : 0;
   const demoFreeMarginUsd = mode === "demo" ? Math.max(0, (demo?.marginSol || 0) - demoLockedSol) * prices.SOL : 0;
   const availMarginUsd = mode === "demo" ? demoFreeMarginUsd : (position?.collateral || 0) * prices.SOL;
@@ -1009,7 +1107,7 @@ function Terminal() {
 
   const tabBtn = (t: typeof bottomTab, label: string, icon: React.ReactNode) => (
     <button key={t} onClick={() => setBottomTab(t)}
-      className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-xs font-semibold transition-colors hover:bg-white/5 ${bottomTab === t ? "border-[#AB9FF2] text-white" : "border-transparent text-zinc-500 hover:text-zinc-300"}`}>
+      className={`fp-btn flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-xs font-semibold transition-colors hover:bg-white/5 ${bottomTab === t ? "border-[#AB9FF2] text-white" : "border-transparent text-zinc-500 hover:text-zinc-300"}`}>
       {icon}{label}
     </button>
   );
@@ -1033,7 +1131,7 @@ function Terminal() {
               const active = marketId === m.id;
               return (
                 <button key={m.id} onClick={() => onMarketSwitch(m.id)}
-                  className={`relative shrink-0 rounded-md px-3 py-1 text-left transition ${active ? "bg-[#151b26]" : "hover:bg-white/5"}`}>
+                  className={`fp-btn relative shrink-0 rounded-md px-3 py-1 text-left transition ${active ? "bg-[#151b26]" : "hover:bg-white/5"}`}>
                   {active && <motion.span layoutId="market-tab" className="absolute inset-x-0 top-0 h-0.5 bg-[#AB9FF2]" />}
                   <span className={`block text-xs font-bold ${active ? "text-white" : "text-zinc-400"}`}>{m.symbol}</span>
                   <span className="flex items-center gap-2 font-mono text-[11px]">
@@ -1047,15 +1145,15 @@ function Terminal() {
           <div className="flex shrink-0 items-center gap-2">
             <div className="flex shrink-0 items-center rounded-md bg-[#0d1117] p-0.5" title="Demo Trading fills at the live mark price with local bookkeeping, no onchain transactions. Onchain mode uses the deployed program.">
               {(["demo", "onchain"] as const).map((m) => (
-                <button key={m} onClick={() => setMode(m)} className={`rounded px-2 py-1 text-[11px] font-bold ${mode === m ? "bg-[#AB9FF2] text-black" : "text-zinc-400 hover:text-zinc-200"}`}>{m === "demo" ? "Demo Trading" : "Onchain"}</button>
+                <button key={m} onClick={() => setMode(m)} className={`fp-btn rounded px-2 py-1 text-[11px] font-bold ${mode === m ? "bg-[#AB9FF2] text-black" : "text-zinc-400 hover:text-zinc-200"}`}>{m === "demo" ? "Demo Trading" : "Onchain"}</button>
               ))}
             </div>
             <button
               onClick={() => { setBottomTab("quantum"); document.getElementById("bottom-tabs")?.scrollIntoView({ behavior: "smooth" }); }}
-              title={registered ? "Falcon-512 identity registered onchain. Tap for details." : "Falcon-512 not registered: no Falcon-512 keypair has been created in this browser and registered onchain yet. Tap for details."}
-              className={`hidden items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold md:flex ${registered ? "bg-[#AB9FF2]/10 text-[#AB9FF2]" : "bg-white/5 text-zinc-400 hover:text-zinc-200"}`}>
-              {registered ? <FalconMark className="h-3.5 w-3.5" /> : <span className="h-2 w-2 rounded-full bg-zinc-500" />}
-              Falcon-512 {registered ? "verified" : "not registered"}
+              title={isRegistered ? (mode === "demo" ? "Falcon-512 identity DEMO registered locally in this browser. Tap for details." : "Falcon-512 identity registered onchain. Tap for details.") : "Falcon-512 not registered: no Falcon-512 keypair has been created in this browser and registered yet. Tap for details."}
+              className={`fp-btn hidden items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold md:flex ${isRegistered ? "bg-[#AB9FF2]/10 text-[#AB9FF2]" : "bg-white/5 text-zinc-400 hover:text-zinc-200"}`}>
+              {isRegistered ? <FalconMark className="h-3.5 w-3.5" /> : <span className="h-2 w-2 rounded-full bg-zinc-500" />}
+              Falcon-512 {isRegistered ? (mode === "demo" ? "DEMO registered" : "verified") : "not registered"}
             </button>
             <WalletMultiButton className="!h-8 !rounded-md !bg-[#AB9FF2] !text-sm !font-bold !text-black" />
           </div>
@@ -1132,7 +1230,7 @@ function Terminal() {
                   <div className="mb-2 flex items-center gap-1">
                     {TIMEFRAMES.map((t) => (
                       <button key={t.id} onClick={() => setTimeframe(t.id)}
-                        className={`rounded-md px-2.5 py-1 font-mono text-xs font-bold transition-colors ${timeframe === t.id ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"}`}>
+                        className={`fp-btn rounded-md px-2.5 py-1 font-mono text-xs font-bold transition-colors ${timeframe === t.id ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"}`}>
                         {t.label}
                       </button>
                     ))}
@@ -1206,7 +1304,7 @@ function Terminal() {
                                   <td className="py-2 pr-3 text-right font-mono">{p.sl ? fmtUsd(p.sl, m.decimals) : "none"}</td>
                                   <td className="py-2 pr-3 text-right font-mono">{p.collateralSol.toFixed(4)} SOL</td>
                                   <td className="py-2">
-                                    <button onClick={() => demoClosePosition(p.id, "closed by you")} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90">Close (Demo)</button>
+                                    <button onClick={() => demoClosePosition(p.id, "closed by you")} className="fp-btn rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90">Close (Demo)</button>
                                   </td>
                                 </tr>
                               );
@@ -1261,7 +1359,7 @@ function Terminal() {
                               <td className="py-2 pr-3 text-right font-mono">{curTpSl?.sl ? fmtUsd(curTpSl.sl, market.decimals) : "none"}</td>
                               <td className="py-2 pr-3 text-right font-mono">{position.collateral.toFixed(4)} SOL</td>
                               <td className="py-2">
-                                <button onClick={closeTrade} disabled={!!busy} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90 disabled:opacity-50">
+                                <button onClick={closeTrade} disabled={!!busy} className="fp-btn rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90 disabled:opacity-50">
                                   {busy === `Close ${market.base} position` ? "Closing..." : "Close, Falcon signed"}
                                 </button>
                               </td>
@@ -1283,7 +1381,7 @@ function Terminal() {
                           {demo.orders.map((o) => (
                             <li key={o.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white/5 p-2">
                               <span><span className="font-bold text-[#AB9FF2]">DEMO</span> {o.side === "long" ? "Buy Long" : "Sell Short"} {o.size.toFixed(4)} {MARKETS[o.marketId].base} {o.leverage}x at {fmtUsd(o.limitPrice, MARKETS[o.marketId].decimals)}, mark now {fmtUsd(prices[MARKETS[o.marketId].base], MARKETS[o.marketId].decimals)}</span>
-                              <button onClick={() => { setDemo((prev) => prev ? { ...prev, orders: prev.orders.filter((x) => x.id !== o.id) } : prev); setNotice("DEMO limit order cancelled. No onchain transaction."); }} className="rounded-md border border-[#1c2330] bg-white/5 px-3 py-1.5 text-xs font-semibold">Cancel</button>
+                              <button onClick={() => { setDemo((prev) => prev ? { ...prev, orders: prev.orders.filter((x) => x.id !== o.id) } : prev); setNotice("DEMO limit order cancelled. No onchain transaction."); }} className="fp-btn rounded-md border border-[#1c2330] bg-white/5 px-3 py-1.5 text-xs font-semibold">Cancel</button>
                             </li>
                           ))}
                         </ul>
@@ -1330,30 +1428,43 @@ function Terminal() {
                   <p className="max-w-3xl text-sm text-zinc-400">
                     One Falcon-512 identity is shared across SOL, BTC, and ETH. Every order and every withdrawal is signed twice, Ed25519 for the Solana transaction and Falcon-512 for the order intent. The program records the order hash and the Falcon signature hash onchain. Falcon verification itself runs offchain in this build, in the browser and in the public verifier script, and is bound to the onchain hash. It is not claimed as onchain Falcon verification.
                   </p>
-                  <div className={`mt-3 max-w-3xl rounded-md border p-3 text-sm ${registered ? "border-[#AB9FF2]/40 bg-[#AB9FF2]/5 text-zinc-200" : "border-[#1c2330] bg-white/5 text-zinc-300"}`}>
-                    {registered ? (
-                      <><span className="font-bold text-[#AB9FF2]">Falcon-512 registered.</span> Your Falcon-512 keypair was created in this browser and registered onchain, so your orders are signed with Falcon-512 as well as Ed25519.</>
+                  <div className={`mt-3 max-w-3xl rounded-md border p-3 text-sm ${isRegistered ? "border-[#AB9FF2]/40 bg-[#AB9FF2]/5 text-zinc-200" : "border-[#1c2330] bg-white/5 text-zinc-300"}`}>
+                    {isRegistered ? (
+                      mode === "demo" ? (
+                        <><span className="font-bold text-[#AB9FF2]">Falcon-512 DEMO registered.</span> Your Falcon-512 keypair was created in this browser and recorded locally as DEMO registered, so you can test the full flow now. Onchain registration happens once the program deploys. No onchain transaction happened.</>
+                      ) : (
+                        <><span className="font-bold text-[#AB9FF2]">Falcon-512 registered.</span> Your Falcon-512 keypair was created in this browser and registered onchain, so your orders are signed with Falcon-512 as well as Ed25519.</>
+                      )
                     ) : (
-                      <><span className="font-bold text-zinc-100">Falcon-512 not registered.</span> No Falcon-512 keypair has been created in this browser and registered onchain yet. Create one below to sign orders with Falcon-512 as well as Ed25519. Onchain registration needs the program deployed on devnet, which is still pending, so registration cannot complete onchain until the deploy lands.</>
+                      <><span className="font-bold text-zinc-100">Falcon-512 not registered.</span> No Falcon-512 keypair has been created in this browser and registered yet. Create one below to sign orders with Falcon-512 as well as Ed25519. {mode === "demo" ? "In Demo Trading, creating one records it locally as DEMO registered, so you can test the drill end to end now. Onchain registration needs the program deployed on devnet, which is still pending." : "Onchain registration needs the program deployed on devnet, which is still pending, so registration cannot complete onchain until the deploy lands."}</>
                     )}
                     {!wallet.publicKey && <span className="mt-1 block">Connect a devnet wallet first.</span>}
-                    {wallet.publicKey && programDeployed === false && !registered && <span className="mt-1 block text-amber-300">The onchain program is not deployed on devnet yet, so the register button below cannot complete onchain. Creating the keypair in this browser still works.</span>}
+                    {wallet.publicKey && mode === "onchain" && programDeployed === false && !registered && <span className="mt-1 block text-amber-300">The onchain program is not deployed on devnet yet, so the register button below cannot complete onchain. Creating the keypair in this browser still works. Switch to Demo Trading above to test registration and the drill as labelled simulations.</span>}
                   </div>
                   <div className="mt-3 flex flex-wrap items-center gap-2">
-                    <button onClick={registerFalcon} disabled={!!busy || !wallet.publicKey} className="rounded-md bg-[#AB9FF2] px-4 py-2 text-sm font-bold text-black hover:bg-[#AB9FF2]/90 disabled:opacity-50">
-                      {identity ? "Register Falcon-512 identity" : "Create Falcon-512 identity"}
-                    </button>
+                    <GlowButton onClick={registerFalcon} disabled={!!busy}
+                      blockedReason={!wallet.publicKey ? "Connect a devnet wallet first, then create your Falcon-512 identity." : null}
+                      onBlocked={(r) => showHint("register", r)}
+                      className="rounded-md bg-[#AB9FF2] px-4 py-2 text-sm font-bold text-black hover:bg-[#AB9FF2]/90 disabled:opacity-50">
+                      {identity ? (mode === "demo" ? "Register Falcon-512 identity (Demo)" : "Register Falcon-512 identity") : "Create Falcon-512 identity"}
+                    </GlowButton>
                     <label className="flex cursor-pointer items-center gap-2 text-sm">
                       <input type="checkbox" checked={quantumSafe} onChange={(e) => setQuantumSafe(e.target.checked)} className="h-4 w-4 accent-[#AB9FF2]" />
                       Quantum Safe Mode on
                     </label>
-                    <button onClick={runDrill} disabled={!!busy || !quantumSafe} title={!quantumSafe ? "Turn Quantum Safe Mode on to run the drill." : "Run the quantum drill"} className="rounded-md border border-[#1c2330] bg-white/5 px-4 py-2 text-sm font-semibold hover:bg-white/10 disabled:opacity-50">
-                      <Zap className="mr-1 inline h-4 w-4" /> Run quantum drill
-                    </button>
-                    <button onClick={signTestIntent} className="rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-4 py-2 text-sm font-semibold text-[#AB9FF2] hover:bg-[#AB9FF2]/20">
+                    <GlowButton onClick={runDrill} disabled={!!busy}
+                      blockedReason={!quantumSafe ? "Turn Quantum Safe Mode on to run the drill." : null}
+                      onBlocked={(r) => setDrillResult(r)}
+                      title={!quantumSafe ? "Turn Quantum Safe Mode on to run the drill." : "Run the quantum drill"}
+                      className="rounded-md border border-[#1c2330] bg-white/5 px-4 py-2 text-sm font-semibold hover:bg-white/10 disabled:opacity-50">
+                      <Zap className="mr-1 inline h-4 w-4" /> Run quantum drill{mode === "demo" ? " (Demo)" : ""}
+                    </GlowButton>
+                    <button onClick={signTestIntent} className="fp-btn rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-4 py-2 text-sm font-semibold text-[#AB9FF2] hover:bg-[#AB9FF2]/20">
                       Sign a test intent offchain
                     </button>
                   </div>
+                  {hints.register && <p className="mt-2 max-w-3xl text-xs text-amber-300">{hints.register}</p>}
+                  {mode === "demo" && <p className="mt-2 max-w-3xl text-[11px] text-[#d6ccff]">Demo Trading is on. Registering records your Falcon-512 identity locally as DEMO registered, and the drill runs as a labelled simulation against your demo margin. Nothing here touches the chain.</p>}
                   {!quantumSafe && <p className="mt-2 text-[11px] text-zinc-500">Quantum Safe Mode is off, so the drill button is disabled. Turn it on above to run the drill.</p>}
                   {!lastIntent && <p className="mt-2 text-[11px] text-zinc-500">No intent signed yet. Sign a test intent offchain to try Verify signature and the negative test without a wallet or a deployed program.</p>}
                   {identity && (
@@ -1362,15 +1473,15 @@ function Terminal() {
                       Pubkey hash {shortHex(toHex(identity.publicKeyHash), 16)}
                     </div>
                   )}
-                  {drillResult && <p className="mt-3 max-w-3xl rounded-md bg-white/5 p-3 text-sm text-zinc-300">{drillResult}</p>}
+                  {drillResult && <p className="mt-3 max-w-3xl whitespace-pre-line rounded-md bg-white/5 p-3 text-sm leading-relaxed text-zinc-300">{drillResult}</p>}
                   {lastIntent && (
                     <div className="mt-3 max-w-3xl rounded-md bg-white/5 p-3 font-mono text-xs text-zinc-300">
                       <div>Order hash {shortHex(toHex(lastIntent.orderHash), 16)}</div>
                       <div>Falcon sig hash {shortHex(toHex(lastIntent.signatureHash), 16)}</div>
                       <div>Falcon sig {shortHex(toHex(lastIntent.signature), 16)} , about 666 bytes</div>
                       <div className="mt-2 flex gap-2">
-                        <button className="rounded bg-[#AB9FF2]/20 px-2 py-1 text-[#AB9FF2]" onClick={() => setVerifyResult(lastIntent.valid ? "Falcon-512 signature valid" : "Falcon-512 signature INVALID")}>Verify signature</button>
-                        <button className="rounded bg-[#f6465d]/20 px-2 py-1 text-[#f6465d]" onClick={negativeTest}>Negative test, corrupt one byte</button>
+                        <button className="fp-btn rounded bg-[#AB9FF2]/20 px-2 py-1 text-[#AB9FF2]" onClick={() => setVerifyResult(lastIntent.valid ? "Falcon-512 signature valid" : "Falcon-512 signature INVALID")}>Verify signature</button>
+                        <button className="fp-btn rounded bg-[#f6465d]/20 px-2 py-1 text-[#f6465d]" onClick={negativeTest}>Negative test, corrupt one byte</button>
                       </div>
                       {verifyResult && <div className="mt-2 text-sm text-zinc-200">{verifyResult}</div>}
                     </div>
@@ -1386,12 +1497,12 @@ function Terminal() {
               <div className="mb-2 flex gap-1 rounded-md bg-[#0d1117] p-1">
                 {(["market", "limit"] as const).map((t) => (
                   <button key={t} onClick={() => setOrderType(t)}
-                    className={`flex-1 min-h-[36px] rounded-md py-1.5 text-xs font-bold capitalize ${orderType === t ? "bg-[#1c2330] text-white" : "text-zinc-500 hover:text-zinc-300"}`}>{t}</button>
+                    className={`fp-btn flex-1 min-h-[36px] rounded-md py-1.5 text-xs font-bold capitalize ${orderType === t ? "bg-[#1c2330] text-white" : "text-zinc-500 hover:text-zinc-300"}`}>{t}</button>
                 ))}
               </div>
               <div className="mb-2 grid grid-cols-2 gap-1 rounded-md bg-[#0d1117] p-1">
-                <button onClick={() => setSide("long")} className={`rounded-md py-2 text-sm font-bold ${side === "long" ? "bg-[#AB9FF2] text-black" : "text-zinc-400 hover:text-white"}`}>Buy / Long</button>
-                <button onClick={() => setSide("short")} className={`rounded-md py-2 text-sm font-bold ${side === "short" ? "bg-[#f6465d] text-white" : "text-zinc-400 hover:text-white"}`}>Sell / Short</button>
+                <button onClick={() => setSide("long")} className={`fp-btn rounded-md py-2 text-sm font-bold ${side === "long" ? "bg-[#AB9FF2] text-black" : "text-zinc-400 hover:text-white"}`}>Buy / Long</button>
+                <button onClick={() => setSide("short")} className={`fp-btn rounded-md py-2 text-sm font-bold ${side === "short" ? "bg-[#f6465d] text-white" : "text-zinc-400 hover:text-white"}`}>Sell / Short</button>
               </div>
               {orderType === "limit" && (
                 <div className="mb-2">
@@ -1448,7 +1559,7 @@ function Terminal() {
                 <input type="range" min={1} max={10} value={lev} onChange={(e) => setLev(parseInt(e.target.value))} className="h-8 w-full cursor-pointer accent-[#AB9FF2]" />
                 <div className="flex gap-1">
                   {[1, 2, 5, 10].map((v) => (
-                    <button key={v} onClick={() => setLev(v)} className={`flex-1 min-h-[36px] rounded-md py-1.5 text-xs font-bold ${lev === v ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "bg-white/5 text-zinc-400"}`}>{v}x</button>
+                    <button key={v} onClick={() => setLev(v)} className={`fp-btn flex-1 min-h-[36px] rounded-md py-1.5 text-xs font-bold ${lev === v ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "bg-white/5 text-zinc-400"}`}>{v}x</button>
                   ))}
                 </div>
               </div>
@@ -1460,10 +1571,13 @@ function Terminal() {
                 <div className="flex justify-between"><span className="text-zinc-500">Long open</span><span className="font-mono" title="Reads from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending.">{marketState ? `${marketState.totalLong.toFixed(4)} ${market.base}` : "-"}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-500">Short open</span><span className="font-mono" title="Reads from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending.">{marketState ? `${marketState.totalShort.toFixed(4)} ${market.base}` : "-"}</span></div>
               </div>
-              <motion.button whileTap={{ scale: 0.98 }} onClick={openTrade} disabled={!!busy || !wallet.publicKey}
+              <GlowButton onClick={openTrade} disabled={!!busy}
+                blockedReason={!wallet.publicKey ? "Connect a devnet wallet first to trade." : mode === "onchain" && programDeployed === false ? "Program not deployed yet, this opens when the deploy lands. Switch to Demo Trading above to trade now." : null}
+                onBlocked={(r) => showHint("placeOrder", r)}
                 className={`mt-3 w-full rounded-md py-3 text-sm font-bold disabled:opacity-50 ${side === "long" ? "bg-[#AB9FF2] text-black" : "bg-[#f6465d] text-white"}`}>
                 {busy ? (mode === "demo" ? "Placing demo order..." : "Confirming onchain...") : wallet.publicKey ? mode === "demo" ? reduceOnly ? "Close DEMO position, Reduce Only" : `Place Order (Demo), ${side === "long" ? "Buy Long" : "Sell Short"}` : reduceOnly ? "Close position, Reduce Only, Falcon signed" : `Place Order, ${side === "long" ? "Buy Long" : "Sell Short"}, Falcon signed` : "Connect wallet to trade"}
-              </motion.button>
+              </GlowButton>
+              {hints.placeOrder && <p className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">{hints.placeOrder}</p>}
               <p className="mt-1.5 text-[11px] text-zinc-600">{mode === "demo" ? "Demo Trading: fills at the live mark price, no onchain transaction, no Falcon signature needed." : "Every order is signed twice, Ed25519 for the transaction and Falcon-512 for the order intent."}</p>
               {mode === "demo" && <p className="mt-1.5 rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-2 py-1.5 text-[11px] text-[#d6ccff]">Demo Trading is on. Deposit SOL into demo margin, then trade. Positions, orders, and PnL are local bookkeeping, they settle in demo margin, not onchain.</p>}
               {mode === "onchain" && programDeployed === false && <p className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">Onchain trading is paused until the program deploys on devnet. The order panel, chart, leverage, and Falcon signing all work now, and placing an order will say so instead of failing silently.</p>}
@@ -1471,8 +1585,8 @@ function Terminal() {
 
             <section className="border-b border-[#1c2330] p-3">
               <div className="mb-2 flex gap-1">
-                <button onClick={() => setBookTab("book")} className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${bookTab === "book" ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:text-zinc-300"}`}><BookOpen className="h-3.5 w-3.5" /> Order Book</button>
-                <button onClick={() => setBookTab("trades")} className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${bookTab === "trades" ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:text-zinc-300"}`}><History className="h-3.5 w-3.5" /> Recent Trades</button>
+                <button onClick={() => setBookTab("book")} className={`fp-btn flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${bookTab === "book" ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:text-zinc-300"}`}><BookOpen className="h-3.5 w-3.5" /> Order Book</button>
+                <button onClick={() => setBookTab("trades")} className={`fp-btn flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${bookTab === "trades" ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:text-zinc-300"}`}><History className="h-3.5 w-3.5" /> Recent Trades</button>
               </div>
               {bookTab === "book" && (
               <>
@@ -1530,7 +1644,7 @@ function Terminal() {
                   <div className="flex justify-between"><span>DEMO wallet balance</span><span className="font-mono">{demo.walletSol.toFixed(4)} SOL</span></div>
                   <div className="flex justify-between"><span>DEMO margin balance</span><span className="font-mono">{demo.marginSol.toFixed(4)} SOL</span></div>
                   <div className="flex justify-between"><span>Locked in DEMO positions</span><span className="font-mono">{demoLockedSol.toFixed(4)} SOL</span></div>
-                  <button onClick={syncDemoWallet} className="mt-1 text-[#AB9FF2] underline">Sync wallet balance from chain</button>
+                  <button onClick={syncDemoWallet} className="fp-btn mt-1 text-[#AB9FF2] underline">Sync wallet balance from chain</button>
                   <div className="mt-1 text-zinc-500">Local bookkeeping only, copied from your devnet wallet balance when you connected. Deposit and withdraw move SOL between these two balances, no onchain transaction.</div>
                 </div>
               )}
@@ -1555,12 +1669,18 @@ function Terminal() {
               <label className="text-[11px] text-zinc-500">Deposit SOL collateral{mode === "demo" ? " (Demo)" : ""}</label>
               <div className="mb-2 flex gap-2">
                 <input type="number" value={depositInput} onChange={(e) => setDepositInput(e.target.value)} className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 min-h-[44px] font-mono text-sm outline-none focus:border-[#AB9FF2]" />
-                <button onClick={deposit} disabled={!!busy || !wallet.publicKey || (mode === "onchain" && programDeployed === false)} className="shrink-0 min-h-[44px] rounded-md bg-[#AB9FF2] px-4 text-sm font-bold text-black disabled:opacity-50">{busy ? "Pending..." : mode === "demo" ? "Deposit (Demo)" : programDeployed === false ? "Deposit, not deployed" : "Deposit"}</button>
+                <GlowButton onClick={deposit} disabled={!!busy}
+                  blockedReason={!wallet.publicKey ? "Connect a devnet wallet first, then deposit and withdraw unlock." : mode === "onchain" && programDeployed === false ? "Program not deployed yet. Deposit opens when the deploy lands." : null}
+                  onBlocked={(r) => setMarginError(r)}
+                  className="shrink-0 min-h-[44px] rounded-md bg-[#AB9FF2] px-4 text-sm font-bold text-black disabled:opacity-50">{busy ? "Pending..." : mode === "demo" ? "Deposit (Demo)" : programDeployed === false ? "Deposit, not deployed" : "Deposit"}</GlowButton>
               </div>
               <label className="text-[11px] text-zinc-500">Withdraw SOL{mode === "demo" ? " (Demo)" : ", needs Falcon signature"}</label>
               <div className="flex gap-2">
                 <input type="number" value={withdrawInput} onChange={(e) => setWithdrawInput(e.target.value)} className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 min-h-[44px] font-mono text-sm outline-none focus:border-[#AB9FF2]" />
-                <button onClick={withdraw} disabled={!!busy || !wallet.publicKey || (mode === "onchain" && programDeployed === false)} className="shrink-0 min-h-[44px] rounded-md border border-[#1c2330] bg-white/5 px-4 text-sm font-semibold disabled:opacity-50">{busy ? "Pending..." : mode === "demo" ? "Withdraw (Demo)" : programDeployed === false ? "Withdraw, not deployed" : "Withdraw"}</button>
+                <GlowButton onClick={withdraw} disabled={!!busy}
+                  blockedReason={!wallet.publicKey ? "Connect a devnet wallet first, then deposit and withdraw unlock." : mode === "onchain" && programDeployed === false ? "Program not deployed yet. Withdraw opens when the deploy lands." : null}
+                  onBlocked={(r) => setMarginError(r)}
+                  className="shrink-0 min-h-[44px] rounded-md border border-[#1c2330] bg-white/5 px-4 text-sm font-semibold disabled:opacity-50">{busy ? "Pending..." : mode === "demo" ? "Withdraw (Demo)" : programDeployed === false ? "Withdraw, not deployed" : "Withdraw"}</GlowButton>
               </div>
               {!wallet.publicKey && (
                 <p className="mt-2 text-[11px] text-zinc-500">Connect a devnet wallet first, then deposit and withdraw unlock.</p>

@@ -1,0 +1,55 @@
+/* Button feedback for FalconPerp. Every button gets a live press: a brief
+   purple glow ring and a small scale down while pressed, so a tap feels
+   alive. Buttons that run something also flash a short glow ring after the
+   click (fp-pop, applied by GlowButton). Buttons that cannot respond get a
+   small shake (fp-deny) and an inline note next to the button, never a
+   banner far away. Solana purple #AB9FF2 throughout. */
+
+button {
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 120ms ease, box-shadow 200ms ease, background-color 150ms ease, opacity 150ms ease;
+}
+
+button:not(:disabled):active {
+  transform: scale(0.97);
+  box-shadow: 0 0 0 3px rgba(171, 159, 242, 0.45), 0 0 16px rgba(171, 159, 242, 0.45);
+}
+
+button:focus-visible {
+  outline: 2px solid rgba(171, 159, 242, 0.8);
+  outline-offset: 2px;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+.fp-btn:not(:disabled):active {
+  transform: scale(0.97);
+  box-shadow: 0 0 0 3px rgba(171, 159, 242, 0.45), 0 0 16px rgba(171, 159, 242, 0.45);
+}
+
+/* Short glow ring that plays right after a tap that is going to respond. */
+.fp-pop {
+  animation: fp-pop 380ms ease;
+}
+
+@keyframes fp-pop {
+  0% {
+    box-shadow: 0 0 0 0 rgba(171, 159, 242, 0.6), 0 0 0 rgba(171, 159, 242, 0.55);
+  }
+  100% {
+    box-shadow: 0 0 0 6px rgba(171, 159, 242, 0), 0 0 22px rgba(171, 159, 242, 0);
+  }
+}
+
+/* Small shake for a tap that cannot respond, paired with an inline note. */
+.fp-deny {
+  animation: fp-deny 300ms ease;
+}
+
+@keyframes fp-deny {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-3px); }
+  75% { transform: translateX(3px); }
+}
