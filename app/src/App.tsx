@@ -1467,10 +1467,14 @@ function Terminal() {
                       <p className="text-sm font-semibold text-zinc-200">No open position yet.</p>
                       <p className="mt-1 text-sm text-zinc-400">Connect a devnet wallet, deposit collateral, then open your first trade in {market.symbol}.</p>
                     </div>
-                  ) : !position || (position.collateral === 0 && position.size === 0) ? (
+                  ) : !position || position.size === 0 ? (
                     <div>
-                      <p className="text-sm font-semibold text-zinc-200">No open position yet.</p>
-                      <p className="mt-1 text-sm text-zinc-400">Deposit collateral to open your first trade in {market.symbol}. Your position, entry price, PnL, and liquidation price will show here.</p>
+                      <p className="text-sm font-semibold text-zinc-200">No open position in {market.symbol}.</p>
+                      {position && position.collateral > 0 ? (
+                        <p className="mt-1 text-sm text-zinc-400">Your last position is closed. You still have {position.collateral.toFixed(4)} SOL collateral in this market, withdraw it from the margin panel or use it for your next trade.</p>
+                      ) : (
+                        <p className="mt-1 text-sm text-zinc-400">Deposit collateral to open your first trade in {market.symbol}. Your position, entry price, PnL, and liquidation price will show here.</p>
+                      )}
                     </div>
                   ) : (
                     <div>
