@@ -787,7 +787,7 @@ function Terminal() {
       if (/PositionAlreadyOpen|6007/.test(msg)) msg = "You already have an open position in this market. Close it first, one position per market.";
       if (/NotLiquidatable|6010/.test(msg)) msg = "Position is not below maintenance onchain yet. The onchain mark may differ from the live price, try again after the next mark update.";
       if (/VaultInsufficientFunds|6012/.test(msg)) msg = "The market vault does not hold enough to pay this out. Nothing moved, the position is still open.";
-      if (/MarkOutOfRange|6013/.test(msg)) msg = "The live price is more than 10 percent from the vAMM price, so the mark update was rejected. A trade must move the vAMM first.";
+      if (/MarkOutOfRange|6013/.test(msg)) msg = "The mark update was rejected: a new mark can move at most 10 percent per update and must stay within 25 percent of the vAMM price.";
       updateTx(t, { status: "failed", error: msg });
       setNotice(msg);
       if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(msg);
@@ -854,14 +854,106 @@ function Terminal() {
     });
   };
 
-  const syncMark = async (prog: Program) => {
+  // Post one mark price onchain.
+  const postMark = async (prog: Program, priceUsd: number) => {
+    return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).updateMark(marketId, new BN(Math.round(priceUsd * 1e6)) as never)
+      .accounts({ market: marketPda(marketId), updater: wallet.publicKey! } as any)
+      .rpc();
+  };
+
+  // Read the market account fresh, the way refresh does, so the stepping
+  // loop always works from the last posted mark, not a stale render.
+  const fetchMarketOnchain = async (prog: Program) => {
+    const m = await (prog.account as never as Record<string, { fetch: (a: PublicKey) => Promise<never> }>).market.fetch(marketPda(marketId));
+    const mm = m as unknown as { markPrice: { toNumber: () => number }; baseReserve: { toString: () => string }; quoteReserve: { toString: () => string }; pegMultiplier: { toString: () => string } };
+    return { markPrice: mm.markPrice.toNumber() / 1e6, baseReserve: mm.baseReserve.toString(), quoteReserve: mm.quoteReserve.toString(), pegMultiplier: mm.pegMultiplier.toString() };
+  };
+
+  // vAMM price in USD, mirroring the program's vamm_price exactly:
+  // quote_reserve * PRICE_SCALE / base_reserve, times peg_multiplier /
+  // PRICE_SCALE. BigInt keeps the integer division identical to Rust.
+  const vammPriceUsd = (mkt: { baseReserve: string; quoteReserve: string; pegMultiplier: string }): number | null => {
+    const base = BigInt(mkt.baseReserve);
+    if (base === 0n) return null;
+    const scaled = (BigInt(mkt.quoteReserve) * 1_000_000n / base) * BigInt(mkt.pegMultiplier) / 1_000_000n;
+    return Number(scaled) / 1e6;
+  };
+
+  // Sync the onchain mark to the live price before a trade, walking it in
+  // steps of at most 9 percent, because the program only allows a new mark
+  // within 10 percent of the last mark per update and within 25 percent of
+  // the vAMM price. Returns the mark price the trade will settle at.
+  // If the mark cannot be posted at all, for example the live price is
+  // beyond 25 percent of the vAMM price, the trade still goes ahead at the
+  // last posted mark, with a plain notice naming both prices, so a user is
+  // never stranded in a position because the price moved. The trade itself
+  // moves the vAMM toward the live price, which is how the system recovers.
+  const syncMark = async (prog: Program): Promise<{ markUsed: number; synced: boolean }> => {
     // Never post a placeholder as a price. The mark sync is what open,
     // close, and liquidate all run first, so a null price blocks the trade
     // here with a plain message instead of posting 0 onchain.
     if (rawPrice === null || rawPrice <= 0) throw new Error("Live price is still loading, try again in a second.");
-    return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).updateMark(marketId, new BN(Math.round(price * 1e6)) as never)
-      .accounts({ market: marketPda(marketId), updater: wallet.publicKey! } as any)
-      .rpc();
+    const live = price;
+    const fallback = (markUsed: number) => {
+      setNotice(`The live price is ${fmtUsd(live, market.decimals)} but the onchain mark could not be updated, so this trade will settle at the last posted mark ${fmtUsd(markUsed, market.decimals)}. The trade moves the trading price toward the live price.`);
+      return { markUsed, synced: false };
+    };
+    let mkt;
+    try {
+      mkt = await fetchMarketOnchain(prog);
+    } catch {
+      // The market account could not be read, so there is no last mark to
+      // fall back to. Try one direct post of the live price; if that fails
+      // the trade is blocked with the plain error, as before.
+      await postMark(prog, live);
+      return { markUsed: live, synced: true };
+    }
+    let cur = mkt.markPrice;
+    const vamm = vammPriceUsd(mkt);
+    if (cur <= 0) {
+      // No mark posted yet, the program uses only the vAMM anchor for the
+      // first mark, so post the live price directly.
+      try {
+        await postMark(prog, live);
+        return { markUsed: live, synced: true };
+      } catch {
+        throw new Error("The mark update was rejected: a new mark must stay within 25 percent of the vAMM price.");
+      }
+    }
+    // Walk the mark toward the live price in steps of at most 9 percent,
+    // staying inside the 25 percent vAMM band. Each step is read back
+    // from the account, so a step that lands is the base for the next.
+    for (let step = 0; step < 6; step++) {
+      const diff = (live - cur) / cur;
+      if (Math.abs(diff) <= 0.09) {
+        try {
+          await postMark(prog, live);
+          return { markUsed: live, synced: true };
+        } catch {
+          return fallback(cur);
+        }
+      }
+      // Next step, 9 percent toward the live price, clamped to 24 percent
+      // of the vAMM price so the program's 25 percent outer bound never
+      // rejects it for drifting too far from the trading price.
+      let next = cur * (diff > 0 ? 1.09 : 0.91);
+      if (vamm !== null) {
+        next = Math.min(next, vamm * 1.24);
+        next = Math.max(next, vamm * 0.76);
+      }
+      if (next === cur) return fallback(cur);
+      try {
+        await postMark(prog, next);
+      } catch {
+        return fallback(cur);
+      }
+      try {
+        cur = (await fetchMarketOnchain(prog)).markPrice;
+      } catch {
+        cur = next;
+      }
+    }
+    return fallback(cur);
   };
 
   const openTrade = async () => {
@@ -981,7 +1073,7 @@ function Terminal() {
     if (!id || !registered) { setNotice("Register your Falcon-512 identity first."); return; }
     const prevPos = position;
     const prevTpSl = tpSl[marketId];
-    const exitPrice = price;
+    let exitPrice = price;
     const storedLev = wallet.publicKey ? readOpenLev(wallet.publicKey.toBase58(), marketId) : null;
     setTpSl((t) => { const n = { ...t }; delete n[marketId]; return n; });
     const payload = `falcon-perp|market:${marketId}|close|nonce:${Date.now()}`;
@@ -989,7 +1081,10 @@ function Terminal() {
     setLastIntent(intent);
     let closeSig: string | null = null;
     const err = await withProgram(`Close ${market.base} position`, async (prog) => {
-      await syncMark(prog);
+      // The close settles at the mark actually used, which is the live
+      // price when the sync lands and the last posted mark when the
+      // fallback runs, so the history row records the real exit price.
+      exitPrice = (await syncMark(prog)).markUsed;
       return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).closePosition(
         marketId, [...intent.orderHash] as never, [...intent.signatureHash] as never
       ).accounts({
@@ -1033,12 +1128,12 @@ function Terminal() {
     if (!position || position.size === 0) { setNotice(`No open position in ${market.symbol} to liquidate.`); return; }
     const prevPos = position;
     const prevTpSl = tpSl[marketId];
-    const exitPrice = price;
+    let exitPrice = price;
     const storedLev = wallet.publicKey ? readOpenLev(wallet.publicKey.toBase58(), marketId) : null;
     setTpSl((t) => { const n = { ...t }; delete n[marketId]; return n; });
     let liquidateSig: string | null = null;
     const err = await withProgram(`Liquidate ${market.base} position`, async (prog) => {
-      await syncMark(prog);
+      exitPrice = (await syncMark(prog)).markUsed;
       return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).liquidate(
         marketId
       ).accounts({

@@ -45,10 +45,14 @@ is the verified one. No user funds were touched; only the deploy wallet traded.
 - liquidate uses equity, collateral plus unrealized PnL at the mark, signed
   by side, over notional, and fires below 500 bps maintenance. It moves
   every spendable lamport in the position to the vault.
-- update_mark stays permissionless but rejects a mark more than 10 percent
-  away from the current vAMM price, error MarkOutOfRange (6013). The
-  frontend posts the live price from the user wallet before every open and
-  close, so that flow is unchanged.
+- update_mark stays permissionless but rejects a mark outside the allowed
+  range, error MarkOutOfRange (6013). The bound was redesigned the same day
+  because the 10 percent rule alone deadlocked the DEX, see the Mark bound
+  redesign section below: a new mark must be within 10 percent of the last
+  mark per update and within 25 percent of the vAMM price. The frontend
+  posts the live price from the user wallet before every open and close,
+  walking the mark in steps, and falls back to the last posted mark rather
+  than blocking the trade.
 - ClosePosition gained vault and systemProgram accounts. The frontend close
   call passes both, live bundle index-BMeWRfgP.js, verified live to contain
   the vault account and both new error names. No other UI, copy, or logic
@@ -95,10 +99,11 @@ withdrawable. Nothing was closed or withdrawn for him.
   settlement or cap position size against vault funds.
 - The mark bound is two-part: within 10 percent of the last mark per update,
   and within 25 percent of the vAMM price. A live move beyond 25 percent of
-  the vAMM price still cannot be posted, and then the frontend must fall back
-  to the last mark with a warning rather than strand the user; that fallback
-  is a separate frontend change. Mainnet needs a verified oracle, not this
-  bound.
+  the vAMM price still cannot be posted, and then the frontend falls back to
+  the last posted mark with a notice naming both prices and the trade goes
+  ahead, so a user is never stranded in a position because the price moved.
+  The trade moves the vAMM toward the live price, which is how the system
+  recovers. Mainnet needs a verified oracle, not this bound.
 - Liquidation has no liquidator incentive in v1; anyone can call it but
   nobody is paid to. The liquidated collateral goes to the market vault.
 
@@ -162,14 +167,51 @@ $61.43, vAMM $62.6222; BTC mark $48,403, vAMM $48,403.
   ratio stayed near 34%, far above the 500 bps maintenance threshold, so
   it was never at liquidation risk.
 
+### Frontend half, Dec 7 2026: stepping and fallback
+
+The program side alone does not fix the user experience: the old frontend
+posted the live price in one updateMark call, so a live price more than 10
+percent from the last mark still failed the sync and blocked the trade.
+app/src/App.tsx now walks the mark and never strands the user:
+
+- syncMark reads the market account fresh, computes the vAMM price from
+  the reserves exactly the way the program does (quote_reserve times peg
+  multiplier over base_reserve), and posts the live price in steps of at
+  most 9 percent, each step re-read from the account and clamped inside 24
+  percent of the vAMM price, up to 6 steps.
+- If a step is rejected, or the live price is beyond 25 percent of the
+  vAMM price, the trade still goes ahead at the last posted mark, with a
+  plain notice naming the live price and the mark being used and saying the
+  trade will settle at the last posted mark. The trade moves the vAMM
+  toward the live price, which is how the system recovers. A user is never
+  stranded in a position because the price moved.
+- Close and liquidate record the mark actually used as the exit price in
+  trade history, so the history row matches the settlement instead of the
+  live price when the fallback runs. The MarkOutOfRange error text now
+  reads the new rule, 10 percent per update and 25 percent from the vAMM
+  price. The quantum drill does not call syncMark and is unaffected.
+- Verified Dec 7 2026 in headless Chromium against the local production
+  build, fake Phantom wallet with a real Ed25519 signature, mocked devnet
+  RPC and CoinGecko, with real clicks on Place Order. Stepping test, live
+  $70.00 against a $60.74 mark: sends were deposit 0.024 SOL, updateMark
+  $66.2066, updateMark $70.00, openPosition, and the final onchain mark
+  was $70.00 with no fallback notice. Fallback test, live $90.00 with
+  updateMark forced to fail: sends were deposit 0.024 SOL, one updateMark
+  attempt, then openPosition anyway, and the notice read "The live price
+  is $90.00 but the onchain mark could not be updated, so this trade will
+  settle at the last posted mark $60.74. The trade moves the trading price
+  toward the live price." Zero uncaught page errors in both runs. The
+  harness is scratch at /tmp/markcheck/verify-mark-frontend.mjs, not part
+  of the repo.
+
 ## Status, Dec 7 2026
 
-- Program DEPLOYED to devnet Dec 7 2026, slot 530406204, deploy tx 3GmX9UCpWoRzK5u2z65yFE75UusHvgpjvnLJoiMyUa4TKWH9dbgi88ELm9nzGHYbTGKGmXiFGoQ6Lb1MTuuNWGxT, program data account 8z1gcdbH5cH8YB6xDdWAz2qvS7yDBAU3yktD53kbt3dA, authority EiYP9RvvFAVU2SbjQBeC9ELS7GtBQUQNnoKcsHQMAdpo. Superseded the same day by the vault settlement upgrade, deploy 3, slot 530512540, tx 41XQmGiip3cV7GVnY7jNkZrMY2evRh5y1GxyqojAbeapnUs4rhYMYupM5CoUf7vfDabBu7LxAA9VQQAQPAjFScpr, which is the current program. See the upgrade section above.
+- Program DEPLOYED to devnet Dec 7 2026, slot 530406204, deploy tx 3GmX9UCpWoRzK5u2z65yFE75UusHvgpjvnLJoiMyUa4TKWH9dbgi88ELm9nzGHYbTGKGmXiFGoQ6Lb1MTuuNWGxT, program data account 8z1gcdbH5cH8YB6xDdWAz2qvS7yDBAU3yktD53kbt3dA, authority EiYP9RvvFAVU2SbjQBeC9ELS7GtBQUQNnoKcsHQMAdpo. Superseded the same day by the vault settlement upgrade, deploy 3, slot 530512540, tx 41XQmGiip3cV7GVnY7jNkZrMY2evRh5y1GxyqojAbeapnUs4rhYMYupM5CoUf7vfDabBu7LxAA9VQQAQPAjFScpr. Superseded again the same day by the mark bound redesign, slot 530521073, tx niy5GMpLV6Pgq4ynzX4zD2ReGtMqcZjSLB6Q3cdAxnS3AvL5emVhJgxwgNhP1k591H7RSXxV4Ry2V4xTcQrhwJb, same program ID 67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ, which is the current program. Walk test, deploy wallet only: a 15 percent mark jump in one update rejected with MarkOutOfRange, the same 15 percent in two steps accepted, a mark over 25 percent from the vAMM price rejected. Verification script scripts/verify-mark-walk.mjs, in the repo at commit de6ff5ae. See the Mark bound redesign section above.
 - The deploy was blocked for hours by Solana SIMD-0500, active on devnet: only sBPF v3 programs are accepted for new deploys, v0, v1 and v2 are rejected with "Detected sbpf_version required by the executable which are not enabled". The fix was `cargo build-sbf --arch v3` (e_flags 0x3) and deploy from that buffer. The v3 buffer was GnjjSpWaBLztRETkPnHDquF25hU12CeGyowe7eeq1jss.
 - All three markets initialized onchain with live marks, and the deploy wallet Falcon-512 identity is registered onchain.
 - A 0.05 SOL deposit was made onchain into the SOL-PERP position for the deploy wallet, verified by the verifier script.
 - Program builds clean with cargo build-sbf, .so at target/deploy/falcon_perp.so.
-- Frontend builds clean and is live on Vercel at https://falcon-perp.vercel.app. Current live bundle assets/index-Cp01s499.js, the M-pass frontend, verified live Dec 7 2026 to contain the Liquidate button, the open-leverage store, the indicative funding label, the registered pill, and the 6006-only drill classifier. No old strings remain in the live bundle: no funding countdown, no "Falcon-512 verified", no "not deployed" copy.
+- Frontend builds clean and is live on Vercel at https://falcon-perp.vercel.app. Current live bundle assets/index-DN3Okloj.js, the mark stepping and fallback frontend, verified live Dec 7 2026 to contain the fallback notice, the new 6013 text, and the stepping code, with no old 10-percent-only mark string. The M-pass items are still in it: Liquidate button, open-leverage store, indicative funding label, registered pill, 6006-only drill classifier, no funding countdown, no "Falcon-512 verified", no "not deployed" copy.
 - Falcon-512 verified in Node and onchain: pubkey 897 bytes, secret 1281 bytes, signature 657 bytes, verify true, corrupted signature verify false.
 - Two IDL bugs were found and fixed Dec 7 2026, both in app/src/idl.json: the instruction discriminators for the multi-word instructions were computed from camelCase names, but the program computes them from snake_case, so every multi-word instruction call failed with InstructionFallbackNotFound; and the account flags used the old isMut and isSigner keys, but Anchor 0.31 reads writable and signer, so every account was sent read-only and every init call failed with writable privilege escalated. Both are fixed in the checked-in IDL. The scripts in scripts/raw-*.mjs build transactions directly and do not use the Anchor client.
 
