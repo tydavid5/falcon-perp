@@ -37,7 +37,7 @@ FalconPerp builds the recovery key idea into trading today: your Falcon-512 key 
 
 Program ID, devnet: 67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ
 
-Market PDAs, vault PDAs, and devnet transaction signatures are in DEPLOYMENT.md after deploy.
+Deployed to devnet Dec 7 2026, slot 530406204, deploy tx 3GmX9UCpWoRzK5u2z65yFE75UusHvgpjvnLJoiMyUa4TKWH9dbgi88ELm9nzGHYbTGKGmXiFGoQ6Lb1MTuuNWGxT. All three markets are initialized onchain with live marks, the deploy wallet Falcon-512 identity is registered onchain, and a 0.05 SOL deposit was made onchain into the SOL-PERP position. Market PDAs, vault PDAs, and all devnet transaction signatures are in DEPLOYMENT.md.
 
 ## Run it
 

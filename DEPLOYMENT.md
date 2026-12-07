@@ -3,18 +3,20 @@
 Program ID, devnet: 67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ
 Live demo: https://falcon-perp.vercel.app
 Repo working copy: ~/workspace/solana-falcon-perp
+Repo: https://github.com/tydavid5/falcon-perp
 
-## Status
+## Status, Dec 7 2026
 
-- Program builds clean with cargo build-sbf, .so at target/deploy/falcon_perp.so, 282K.
-- Frontend builds clean and is live on Vercel at https://falcon-perp.vercel.app, verified HTTP 200.
-- Falcon-512 verified in Node: pubkey 897 bytes, secret 1281 bytes, signature 657 bytes, verify true, corrupted signature verify false.
-- Bankrun test: see scripts section, run node app/bankrun-test.mjs from the repo root.
-- Devnet deploy: BLOCKED, no devnet SOL. The devnet RPC faucet is closed, requestAirdrop returns 410, use https://faucet.solana.com, and solana airdrop is rate limited on this shared IP. The deploy wallet is EiYP9RvvFAVU2SbjQBeC9ELS7GtBQUQNnoKcsHQMAdpo, balance 0 SOL. Once 2 SOL is in that wallet, run: solana program deploy --url devnet target/deploy/falcon_perp.so --program-id program-keypair.json, then node scripts/init-markets.mjs, then node scripts/verifier.mjs 0.
+- Program DEPLOYED to devnet Dec 7 2026, slot 530406204, deploy tx 3GmX9UCpWoRzK5u2z65yFE75UusHvgpjvnLJoiMyUa4TKWH9dbgi88ELm9nzGHYbTGKGmXiFGoQ6Lb1MTuuNWGxT, program data account 8z1gcdbH5cH8YB6xDdWAz2qvS7yDBAU3yktD53kbt3dA, authority EiYP9RvvFAVU2SbjQBeC9ELS7GtBQUQNnoKcsHQMAdpo.
+- The deploy was blocked for hours by Solana SIMD-0500, active on devnet: only sBPF v3 programs are accepted for new deploys, v0, v1 and v2 are rejected with "Detected sbpf_version required by the executable which are not enabled". The fix was `cargo build-sbf --arch v3` (e_flags 0x3) and deploy from that buffer. The v3 buffer was GnjjSpWaBLztRETkPnHDquF25hU12CeGyowe7eeq1jss.
+- All three markets initialized onchain with live marks, and the deploy wallet Falcon-512 identity is registered onchain.
+- A 0.05 SOL deposit was made onchain into the SOL-PERP position for the deploy wallet, verified by the verifier script.
+- Program builds clean with cargo build-sbf, .so at target/deploy/falcon_perp.so.
+- Frontend builds clean and is live on Vercel at https://falcon-perp.vercel.app.
+- Falcon-512 verified in Node and onchain: pubkey 897 bytes, secret 1281 bytes, signature 657 bytes, verify true, corrupted signature verify false.
+- Two IDL bugs were found and fixed Dec 7 2026, both in app/src/idl.json: the instruction discriminators for the multi-word instructions were computed from camelCase names, but the program computes them from snake_case, so every multi-word instruction call failed with InstructionFallbackNotFound; and the account flags used the old isMut and isSigner keys, but Anchor 0.31 reads writable and signer, so every account was sent read-only and every init call failed with writable privilege escalated. Both are fixed in the checked-in IDL. The scripts in scripts/raw-*.mjs build transactions directly and do not use the Anchor client.
 
 ## Market PDAs
-
-Computed from seeds ["market", market_id] under the program ID above. Fill in after init-markets runs on devnet.
 
 | Market | Market PDA | Vault PDA | Pyth feed ID |
 |---|---|---|---|
@@ -24,4 +26,16 @@ Computed from seeds ["market", market_id] under the program ID above. Fill in af
 
 ## Devnet transactions
 
-To fill after deploy and init-markets run.
+- Deploy: 3GmX9UCpWoRzK5u2z65yFE75UusHvgpjvnLJoiMyUa4TKWH9dbgi88ELm9nzGHYbTGKGmXiFGoQ6Lb1MTuuNWGxT
+- SOL-PERP init: 3pGSTHbmFBNpXY3VUpKqQWyQu1j7kGcJ22JF3bpPqV3BdyZRnuiFqzXpBfDjmV6HafoP7oxNvHsvjdAjAYN6YPQz
+- SOL-PERP mark ($62.72): wix4HdSBnCgoy6eTKi9g9rMpu8C9xNN3QhXnKy4m8aR1AFDi9z7PJHPsstVEvk6X2N6FCcQUXE8WsTTnpC3bQKp
+- BTC-PERP init: 4AkyrB4ZaHYq44NeN5TAS96FUqCUL9c48ebGdr5NqBpMxbAyZStLypTn8K9uPPJ4yi4jxAdqa128CNYGtZi61xSm
+- BTC-PERP mark ($48,403): 2G9FGAkAuJ2MoRBFjw7VUZJWNJPmyT4JTWBe7zEvNYwVi7JogoUnUTe9LwXKbgR77u3BDKD57xsqUjyJ8MpVEzUy
+- ETH-PERP init: saamgwasvfi8PDRRUoz7sNkDiRmCbsx8sf7daWeCGUiNnHr5DsMDGN9vPGcmC4hVJ7XTRqLwuquuDiaRoVpKJkb
+- ETH-PERP mark ($1,501.27): 2yGDwXkVb6pxHVxGkCgg297msGayXreU43rWwdhrX2xVpMTKgE2Cv6qTsahBC4ur7SkgpVzDBcKtH4YEiYzLTLKn
+- Falcon-512 identity register (deploy wallet, identity PDA Ks9mcRT5DSgdG6V7fwLcoJJnTQgR5fuxgDxKmcNuzHh, pubkey hash 9df31acee2ab1219cb4e341322a8fa0f59562c67d15baeaa98d0dfc6dcb0a943): 2Lb54SXZkweEcGGcSzRWALrr9nTxaK5skFWoLgzTwvKHeVikR2Xzn6qYEHTfgijT39xeMV3xFNQPUgYoa5MpkwHi
+- Deposit 0.05 SOL to SOL-PERP position (position PDA 8t15NraZwTivScxSN5qJLSqirZqFbhyBrvN87Yx5pGMU): confirmed onchain, position collateral 0.05 SOL read back by scripts/verifier.mjs 0.
+
+## Verifier
+
+Run `node scripts/verifier.mjs 0` from the repo root. It reads the market, position and identity accounts, checks the onchain Falcon pubkey hash matches the local keypair, verifies a fresh Falcon-512 signature, and runs the negative test with one byte flipped, which must return false.
