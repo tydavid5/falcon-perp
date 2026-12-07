@@ -2,11 +2,11 @@ import { Buffer } from "buffer";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConnectionProvider, WalletProvider, useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { WalletModalProvider, WalletMultiButton } from "@solana/wallet-adapter-react-ui";
-import { PhantomWalletAdapter, SolflareWalletAdapter } from "@solana/wallet-adapter-wallets";
+import { PhantomWalletAdapter, SolflareWalletAdapter, CoinbaseWalletAdapter, TrustWalletAdapter } from "@solana/wallet-adapter-wallets";
 import { Connection, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
 import { AnchorProvider, BN, Program } from "@coral-xyz/anchor";
 import { AnimatePresence, motion } from "framer-motion";
-import { Activity, ArrowDownRight, ArrowUpRight, Wallet, Zap, BookOpen, History, ListOrdered } from "lucide-react";
+import { Activity, ArrowDownRight, ArrowUpRight, Wallet, Zap, BookOpen, History, ListOrdered, Info } from "lucide-react";
 import { FalconMark } from "./FalconMark";
 import { TradeHistory, type TradeRecord } from "./TradeHistory";
 import { GlowButton, TapButton } from "./MotionButton";
@@ -491,6 +491,7 @@ function Terminal() {
   const [quantumSafe, setQuantumSafe] = useState(true);
   const [drillResult, setDrillResult] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"positions" | "orders" | "history" | "quantum">("positions");
+  const [showMarketDetails, setShowMarketDetails] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   // Once the program not deployed banner is dismissed, it stays dismissed
   // for the session, so it never pops back up over the page again.
@@ -535,12 +536,12 @@ function Terminal() {
   useEffect(() => { const t = setInterval(() => setNowMs(Date.now()), 1000); return () => clearInterval(t); }, []);
 
   const programErrorRef = useRef<string | null>(null);
-  const programBlockedNotice = "The FalconPerp program is not deployed on devnet yet, so this cannot complete onchain right now. The chart, prices, and offchain Falcon signing still work. Try again after the deploy lands.";
+  const programBlockedNotice = "The FalconPerp program could not be reached on devnet, so this cannot complete onchain right now. The chart, prices, and offchain Falcon signing still work. Check your connection and try again.";
   // The two wordings that set the top banner for the undeployed program.
   // The banner is an Onchain mode message only: it never shows over Demo
   // Trading, where trading works, and never again in a session once it is
   // dismissed. Demo confirmations use other notice text and are unaffected.
-  const isProgramBlockedNotice = (t: string | null) => !!t && (t === programBlockedNotice || t === "The onchain program is not deployed yet, so this cannot complete onchain right now.");
+  const isProgramBlockedNotice = (t: string | null) => !!t && (t === programBlockedNotice || t === "The onchain program could not be reached, so this cannot complete onchain right now.");
   const dismissNotice = () => {
     if (isProgramBlockedNotice(notice)) {
       setProgramNoticeDismissed(true);
@@ -692,9 +693,9 @@ function Terminal() {
   const updateTx = (t: TxState, patch: Partial<TxState>) => setTxs((x) => x.map((y) => (y === t ? { ...y, ...patch } : y)));
 
   const withProgram = async (label: string, fn: (prog: Program) => Promise<string>, onSig?: (sig: string) => void): Promise<string | null> => {
-    if (!program || !wallet.publicKey) { const m = !wallet.publicKey ? "Connect a devnet wallet first." : "The onchain program is not deployed yet, so this cannot complete onchain right now."; setNotice(m); return m; }
+    if (!program || !wallet.publicKey) { const m = !wallet.publicKey ? "Connect a devnet wallet first." : "The onchain program could not be reached, so this cannot complete onchain right now."; setNotice(m); return m; }
     if (programDeployed === false) {
-      const msg = "The onchain program is not deployed yet, so this cannot complete onchain right now.";
+      const msg = "The onchain program could not be reached, so this cannot complete onchain right now.";
       setNotice(msg);
       if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(msg);
       return msg;
@@ -1328,7 +1329,7 @@ function Terminal() {
                     <span className="text-[10px] leading-tight text-zinc-500">Funding, next in {fundingCountdown}</span>
                     <span className={`font-mono text-xs ${marketState ? (funding >= 0 ? "text-[#00c896]" : "text-[#f6465d]") : "text-zinc-300"}`}>{marketState ? `${funding} bps/h, cap 100` : "-"}</span>
                   </div>
-                  <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4" title="Reads from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending.">
+                  <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4" title={marketState ? "Reads from the onchain market account, live." : "Connect a wallet to read the onchain market account."}>
                     <span className="text-[10px] leading-tight text-zinc-500">Open interest</span>
                     <span className="font-mono text-xs text-zinc-300">{marketState ? fmtCompact(oiNotional) : "-"}</span>
                   </div>
@@ -1341,12 +1342,23 @@ function Terminal() {
                         {t.label}
                       </TapButton>
                     ))}
-                    <span className="ml-2 text-[11px] text-zinc-600">TradingView style chart, drag to pan, zoom with the buttons or pinch, hover for OHLC</span>
                   </div>
                   <ErrorBoundary label="Chart" resetKey={`${marketId}-${timeframe}`}>
                     <LiveChart symbol={market.base} decimals={market.decimals} livePrice={price} timeframe={timeframe} bars={chartBars} status={chartData.status} onRetry={retryChart} volume24h={vol24} chartSource={chartData.source} chartError={chartData.chartError} />
                   </ErrorBoundary>
-                  <p className="mt-1 text-[11px] leading-relaxed text-zinc-600">Mark price, {source}. Pyth feed {shortHex(market.feedId, 12)}. Onchain mark {marketState ? fmtUsd(marketState.markPrice, market.decimals) : "not initialized yet, connect a wallet and sync the market to read it onchain"}. {!marketState && "Open interest, Long open, and Short open read from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending."}</p>
+                  <div className="mt-1">
+                    <TapButton onClick={() => setShowMarketDetails((v) => !v)} className="flex items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-300" aria-expanded={showMarketDetails}>
+                      <Info className="h-3 w-3" /> Market details
+                    </TapButton>
+                    <AnimatePresence>
+                      {showMarketDetails && (
+                        <motion.div key="market-details" initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }} transition={{ type: "spring", stiffness: 500, damping: 30 }} className="mt-1 rounded-md border border-[#1c2330] bg-white/[0.03] px-2 py-1.5 text-[11px] leading-relaxed text-zinc-500">
+                          <p>Mark price, {source}. Pyth feed {shortHex(market.feedId, 12)}. Onchain mark {marketState ? `${fmtUsd(marketState.markPrice, market.decimals)}, live.` : "not loaded, connect a wallet to read it onchain."}</p>
+                          {!marketState && <p>Open interest, Long open, and Short open read from the onchain market account.</p>}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
                 </div>
               </motion.div>
             </AnimatePresence>
@@ -1692,8 +1704,8 @@ function Terminal() {
                 <div className="flex justify-between"><span className="text-zinc-500">Margin needed</span><span className="font-mono">${margin.toFixed(2)}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-500">Liquidation price</span><span className="font-mono">${liq.toFixed(2)}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-500">{mode === "demo" ? "Demo margin" : "Your collateral"}</span><span className="font-mono">{mode === "demo" ? `${(demo?.marginSol || 0).toFixed(4)} SOL` : `${position ? position.collateral.toFixed(4) : "0"} SOL`}</span></div>
-                <div className="flex justify-between"><span className="text-zinc-500">Long open</span><span className="font-mono" title="Reads from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending.">{marketState ? `${marketState.totalLong.toFixed(4)} ${market.base}` : "-"}</span></div>
-                <div className="flex justify-between"><span className="text-zinc-500">Short open</span><span className="font-mono" title="Reads from the onchain market account, created when the program is deployed and markets are initialized. Deploy pending.">{marketState ? `${marketState.totalShort.toFixed(4)} ${market.base}` : "-"}</span></div>
+                <div className="flex justify-between"><span className="text-zinc-500">Long open</span><span className="font-mono" title={marketState ? "Reads from the onchain market account, live." : "Connect a wallet to read the onchain market account."}>{marketState ? `${marketState.totalLong.toFixed(4)} ${market.base}` : "-"}</span></div>
+                <div className="flex justify-between"><span className="text-zinc-500">Short open</span><span className="font-mono" title={marketState ? "Reads from the onchain market account, live." : "Connect a wallet to read the onchain market account."}>{marketState ? `${marketState.totalShort.toFixed(4)} ${market.base}` : "-"}</span></div>
               </div>
               <GlowButton onClick={openTrade} disabled={!!busy}
                 blockedReason={!wallet.publicKey ? "Connect a devnet wallet first to trade." : mode === "onchain" && programDeployed === false ? "Program not deployed yet, this opens when the deploy lands. Switch to Demo Trading above to trade now." : null}
@@ -1837,7 +1849,7 @@ function Terminal() {
 }
 
 export default function App() {
-  const wallets = useMemo(() => [new PhantomWalletAdapter(), new SolflareWalletAdapter()], []);
+  const wallets = useMemo(() => [new PhantomWalletAdapter(), new SolflareWalletAdapter(), new CoinbaseWalletAdapter(), new TrustWalletAdapter()], []);
   return (
     <ConnectionProvider endpoint={DEVNET_RPC}>
       <WalletProvider wallets={wallets} autoConnect>

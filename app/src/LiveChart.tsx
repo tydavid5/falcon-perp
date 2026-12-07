@@ -3,7 +3,7 @@ import {
   createChart, CandlestickSeries, HistogramSeries, CrosshairMode, ColorType,
   type IChartApi, type ISeriesApi, type CandlestickData, type HistogramData, type UTCTimestamp,
 } from "lightweight-charts";
-import { Crosshair, TrendingUp, Ruler, ZoomIn, ZoomOut, RotateCcw } from "lucide-react";
+import { Crosshair, TrendingUp, Ruler, ZoomIn, ZoomOut, RotateCcw, Info } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { TapButton } from "./MotionButton";
 
@@ -58,10 +58,11 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
   const [barCount, setBarCount] = useState(0);
   const [magnet, setMagnet] = useState(false);
   const [crosshairOn, setCrosshairOn] = useState(true);
+  const [showSources, setShowSources] = useState(false);
   const [tool, setTool] = useState<"crosshair" | "trend" | "measure">("crosshair");
   const [chartFailed, setChartFailed] = useState<string | null>(null);
-  // Inline note for toolbar buttons that are not wired yet, shown right
-  // under the toolbar instead of leaving a dead button with no answer.
+  // Short tap hint for toolbar buttons that are disabled for now, shown
+  // right under the toolbar instead of leaving a dead button with no answer.
   const [toolHint, setToolHint] = useState<string | null>(null);
   const safeBars = useMemo(() => sanitizeBars(bars), [bars]);
   // Cached bars render at once while a fresh fetch runs, so the chart is
@@ -210,10 +211,6 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
           </div>
           <div className="skeleton flex h-[320px] w-full flex-col items-center justify-center gap-2 px-4 text-center">
             <span className="relative text-sm text-zinc-400">Loading {timeframe} candles for {symbol}...</span>
-            <span className="relative text-xs text-zinc-600">Trying Coinbase, Binance, Kraken, and Bybit in parallel, with CoinGecko history as the fallback. The live price above is current while the chart loads.</span>
-          </div>
-          <div className="flex flex-wrap justify-between gap-x-4 gap-y-0.5 px-1 pt-1 text-[11px] text-zinc-600">
-            <span>Candles from {chartSource}. Mark price from CoinGecko.</span>
           </div>
         </div>
       </div>
@@ -232,8 +229,8 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
   }
 
   const toolBtn = (id: "crosshair" | "trend" | "measure", label: string, icon: React.ReactNode, disabled?: boolean) => (
-    <TapButton key={id} title={disabled ? `${label}, not wired yet, tap for details` : label}
-      onClick={() => { if (disabled) { setToolHint(`${label} is not wired yet, the chart still pans, zooms, and follows the crosshair.`); return; } setToolHint(null); setTool(id); }}
+    <TapButton key={id} title={label}
+      onClick={() => { if (disabled) { setToolHint(`${label} coming soon.`); return; } setToolHint(null); setTool(id); }}
       className={`flex h-10 w-10 items-center justify-center rounded-md transition-colors sm:h-8 sm:w-8 ${tool === id && !disabled ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"} ${disabled ? "opacity-40" : ""}`}>
       {icon}
     </TapButton>
@@ -252,7 +249,6 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
         <TapButton title="Zoom in" onClick={() => zoom(0.8)} className="flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><ZoomIn className="h-4 w-4" /></TapButton>
         <TapButton title="Zoom out" onClick={() => zoom(1.25)} className="flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><ZoomOut className="h-4 w-4" /></TapButton>
         <TapButton title="Reset view" onClick={resetView} className="flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/5 hover:text-zinc-300 sm:h-8 sm:w-8"><RotateCcw className="h-4 w-4" /></TapButton>
-        <span className="mt-1 text-center text-[9px] leading-tight text-zinc-600">Trend and<br />Measure<br />not wired<br />yet</span>
         <AnimatePresence>
           {toolHint && (
             <motion.span key="tool-hint" initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }} transition={{ type: "spring", stiffness: 500, damping: 30 }} className="mt-1 max-w-[76px] text-center text-[9px] leading-tight text-amber-300">{toolHint}</motion.span>
@@ -270,11 +266,18 @@ export function LiveChart({ symbol, decimals, livePrice, timeframe, bars, status
         </div>
         <div ref={containerRef} className="h-[320px] w-full" />
         <div className="flex flex-wrap justify-between gap-x-4 gap-y-0.5 px-1 pt-1 text-[11px] text-zinc-600">
-          <span>
-            Candles from {chartSource}, {barCount} bars. Mark price from CoinGecko. Live ticks update the current candle in place.
-          </span>
-          <span>24h volume approx {volume24h !== null ? fmtCompact(volume24h) : "loading"}, same value as the header above. Spot exchange volume is approximate for perps.</span>
+          <TapButton onClick={() => setShowSources((v) => !v)} className="flex items-center gap-1 text-zinc-500 hover:text-zinc-300" aria-expanded={showSources}>
+            <Info className="h-3 w-3" /> Data sources
+          </TapButton>
         </div>
+        <AnimatePresence>
+          {showSources && (
+            <motion.div key="chart-sources" initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -4 }} transition={{ type: "spring", stiffness: 500, damping: 30 }} className="mt-1 rounded-md border border-[#1c2330] bg-white/[0.03] px-2 py-1.5 text-[11px] leading-relaxed text-zinc-500">
+              <p>Candles from {chartSource}, {barCount} bars. Mark price from CoinGecko. Live ticks update the current candle in place.</p>
+              <p>24h volume approx {volume24h !== null ? fmtCompact(volume24h) : "loading"}, same value as the header above. Spot exchange volume is approximate for perps.</p>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
     </div>
   );
