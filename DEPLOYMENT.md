@@ -93,23 +93,83 @@ withdrawable. Nothing was closed or withdrawn for him.
   so a single close paying more than about 1 SOL profit cannot settle. The
   vaults need topping up as volume grows, and a later version should split
   settlement or cap position size against vault funds.
-- The 10 percent mark bound is against the vAMM price, and the vAMM price
-  only moves when a trade opens or closes. If the live price drifts more
-  than 10 percent from the vAMM price, the frontend's pre-trade mark sync
-  fails and opens and closes block until the vAMM moves, and the vAMM can
-  only move through a trade. Mainnet needs a verified oracle, not this
+- The mark bound is two-part: within 10 percent of the last mark per update,
+  and within 25 percent of the vAMM price. A live move beyond 25 percent of
+  the vAMM price still cannot be posted, and then the frontend must fall back
+  to the last mark with a warning rather than strand the user; that fallback
+  is a separate frontend change. Mainnet needs a verified oracle, not this
   bound.
 - Liquidation has no liquidator incentive in v1; anyone can call it but
   nobody is paid to. The liquidated collateral goes to the market vault.
 
+## Mark bound redesign, Dec 7 2026 (deadlock fix)
+
+Same program ID 67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ. Deploy slot
+530521073, tx niy5GMpLV6Pgq4ynzX4zD2ReGtMqcZjSLB6Q3cdAxnS3AvL5emVhJgxwgNhP1k591H7RSXxV4Ry2V4xTcQrhwJb, data 303,648 bytes, buffer
+6jdQX8wf58Q3pUepU2NaoF3MLyeM91heAr9GNiX1EQzs. 15 Rust unit tests pass,
+including 5 new ones for the two-bound mark check.
+
+### What was wrong
+
+The C3 bound rejected any mark more than 10 percent away from the current
+vAMM price. The frontend posts the mark before every open and close, and a
+rejection blocked the trade, while the vAMM price only moves on trades. So
+if the live price moved more than 10 percent from the vAMM price with no
+trades in between, the mark sync failed, the trade was blocked, the vAMM
+never moved, and the sync kept failing. The DEX bricked itself.
+
+### The fix
+
+update_mark now requires BOTH bounds, reusing MarkOutOfRange (6013):
+1. Within 10 percent of the last mark price per update, so the mark can
+   walk to the live price in steps but never jump to an extreme value.
+2. Within 25 percent of the current vAMM price, so the mark cannot be
+   walked far away from the real market.
+If the stored mark is 0 (no mark posted yet), only the vAMM anchor applies.
+The funding computation is unchanged (mark vs vAMM diff capped at 100 bps).
+The MarkOutOfRange error message now reads "Mark is outside the allowed
+range, 10 percent per update and 25 percent from the vAMM price", and
+app/src/idl.json was updated to match. No instruction or account changed,
+so the frontend close, open, and mark calls are untouched. Vault
+settlement (C1) and equity liquidation (C2) are unchanged.
+
+### Verification, deploy wallet only, Dec 7 2026
+
+Full script at scripts/verify-mark-walk.mjs. Starting state: SOL mark
+$61.43, vAMM $62.6222; BTC mark $48,403, vAMM $48,403.
+- Test 1: SOL mark +15% in one update to $70.64 rejected with
+  MarkOutOfRange (6013), mark unchanged at $61.43. Tx
+  x8XzJ6GyoCXXvKRHw6z7AF6RmwXuXRp8sLaLV8LzY9C2ERLffMBTZCqHqfn4LtiWXp1c2MHC923nrUUxJKGopKv.
+- Test 2: same +15% in two steps, +9% to $66.96 then +6% to $70.98, both
+  accepted. Tx 3nfXByk8Lj7QLt84d3qqy5pYh37tdPSJeKiwu9nQfWtVACvHyvhjPDZeswddr1kQoo5vWW5r3FdjKft7h4gVAMbu and
+  NPvLv1v2YNFAD5Dis4tWycdoJrWggpqULVBRVvGLLpJVmhUFiFMvikpVQpLk1KHvCTgmRiovR7mN43NFttj5KRh.
+  The second step is +13.3% from the vAMM price, which the old bound
+  would have rejected, so this proves the new program is live.
+- Test 3: BTC mark walked in three steps to $60,382.98 (24.8% above the
+  vAMM price), then a +1% step to $60,986.81 (26.0% above vAMM) rejected
+  with MarkOutOfRange (6013), mark unchanged at $60,382.98. Tx
+  3rkg2kYcdmzMDTH1hs7vHkbENTsHoTXW6zdNH4sCSE1Ld2EeUM51SvmZz9aq7xFuh5SukpuRdxNRgET9GGYprHsy.
+  The walk steps were accepted on tx 4Ni4hKCATBeLMEAXz2wLk6jLPxaQhgopHM1D8JTMhdqV22saA3qhMcQF3doKJ4WGCan1CB4MkwEyLZu5a72L1DoQ,
+  2NNBahaaXTwciXk25ZPUxYGEUKFCa4Y8ZmGtmVm6s5QCD3jyiPdAkweAr4jeBpffs4SvmyafJLEnwmSq3aJMWvyv, and
+  7BydvnifdYDX7jRGjiz7xzhSY8jm9Qeci5v8JCf9pWjC6WQbHcfNTDd3CZ26oKoEV3zbV87AdH8kAH2WfuaMQK3.
+- Marks restored to the live CoinGecko prices by walking back in steps of
+  9% or less: SOL to $60.74, BTC to $47,765. Final state: SOL mark $60.74,
+  vAMM $62.6222; BTC mark $47,765, vAMM $48,403. Deploy wallet balance
+  2.744693515 SOL after verification.
+- 5's open short position BhBba9knH1jZVJKWQTQzyJmpFcoVithfJmSNttNC2x5q was
+  not touched: still 1.1319652 SOL in lamports, field 1.119410349 SOL,
+  size -2.4699 SOL, entry $62.65. During the SOL walk to $70.98 its equity
+  ratio stayed near 34%, far above the 500 bps maintenance threshold, so
+  it was never at liquidation risk.
+
 ## Status, Dec 7 2026
 
-- Program DEPLOYED to devnet Dec 7 2026, slot 530406204, deploy tx 3GmX9UCpWoRzK5u2z65yFE75UusHvgpjvnLJoiMyUa4TKWH9dbgi88ELm9nzGHYbTGKGmXiFGoQ6Lb1MTuuNWGxT, program data account 8z1gcdbH5cH8YB6xDdWAz2qvS7yDBAU3yktD53kbt3dA, authority EiYP9RvvFAVU2SbjQBeC9ELS7GtBQUQNnoKcsHQMAdpo.
+- Program DEPLOYED to devnet Dec 7 2026, slot 530406204, deploy tx 3GmX9UCpWoRzK5u2z65yFE75UusHvgpjvnLJoiMyUa4TKWH9dbgi88ELm9nzGHYbTGKGmXiFGoQ6Lb1MTuuNWGxT, program data account 8z1gcdbH5cH8YB6xDdWAz2qvS7yDBAU3yktD53kbt3dA, authority EiYP9RvvFAVU2SbjQBeC9ELS7GtBQUQNnoKcsHQMAdpo. Superseded the same day by the vault settlement upgrade, deploy 3, slot 530512540, tx 41XQmGiip3cV7GVnY7jNkZrMY2evRh5y1GxyqojAbeapnUs4rhYMYupM5CoUf7vfDabBu7LxAA9VQQAQPAjFScpr, which is the current program. See the upgrade section above.
 - The deploy was blocked for hours by Solana SIMD-0500, active on devnet: only sBPF v3 programs are accepted for new deploys, v0, v1 and v2 are rejected with "Detected sbpf_version required by the executable which are not enabled". The fix was `cargo build-sbf --arch v3` (e_flags 0x3) and deploy from that buffer. The v3 buffer was GnjjSpWaBLztRETkPnHDquF25hU12CeGyowe7eeq1jss.
 - All three markets initialized onchain with live marks, and the deploy wallet Falcon-512 identity is registered onchain.
 - A 0.05 SOL deposit was made onchain into the SOL-PERP position for the deploy wallet, verified by the verifier script.
 - Program builds clean with cargo build-sbf, .so at target/deploy/falcon_perp.so.
-- Frontend builds clean and is live on Vercel at https://falcon-perp.vercel.app.
+- Frontend builds clean and is live on Vercel at https://falcon-perp.vercel.app. Current live bundle assets/index-Cp01s499.js, the M-pass frontend, verified live Dec 7 2026 to contain the Liquidate button, the open-leverage store, the indicative funding label, the registered pill, and the 6006-only drill classifier. No old strings remain in the live bundle: no funding countdown, no "Falcon-512 verified", no "not deployed" copy.
 - Falcon-512 verified in Node and onchain: pubkey 897 bytes, secret 1281 bytes, signature 657 bytes, verify true, corrupted signature verify false.
 - Two IDL bugs were found and fixed Dec 7 2026, both in app/src/idl.json: the instruction discriminators for the multi-word instructions were computed from camelCase names, but the program computes them from snake_case, so every multi-word instruction call failed with InstructionFallbackNotFound; and the account flags used the old isMut and isSigner keys, but Anchor 0.31 reads writable and signer, so every account was sent read-only and every init call failed with writable privilege escalated. Both are fixed in the checked-in IDL. The scripts in scripts/raw-*.mjs build transactions directly and do not use the Anchor client.
 
@@ -135,7 +195,15 @@ withdrawable. Nothing was closed or withdrawn for him.
 
 ## First real user trade, Dec 7 2026 11:16 WAT
 
-5 traded with his own Phantom wallet, JCEFueTXmZXYg5TdxymdTGizdVH4s6db15xCiUq6TmZX, on the live site. Falcon-512 identity registered onchain first, tx 2FLPKoeqvVpZ... (full signature not captured). First open attempt failed with AccountNotInitialized 3012 because no margin had been deposited; fixed in the UI the same morning so Place Order auto-deposits the margin shortfall first, live bundle index-RBvk7FdK.js, commit c2c7a9dc. Retry worked. Open long, tx 5k9tsxvkyNMbZrrcu4MVnCDekKjJ1PdtTwCxASSeRUd6Pg9BS7K6NMnAHemvkjgRCjnznN8ifqQwj97XeWTiLWBd, slot 530428754, no error, fee 0.00008 SOL. Program log: OpenPosition, open long size 4785500 at 62650000 on market 0. Position account BhBba9knH1jZVJKWQTQzyJmpFcoVithfJmSNttNC2x5q read back onchain: market 0 SOL-PERP, size 4.7855 SOL long, entry $62.65, collateral 1.1311 SOL, order hash and Falcon signature hash both recorded and non-zero. Explorer: https://explorer.solana.com/tx/5k9tsxvkyNMbZrrcu4MVnCDekKjJ1PdtTwCxASSeRUd6Pg9BS7K6NMnAHemvkjgRCjnznN8ifqQwj97XeWTiLWBd?cluster=devnet. Still owed: close the position onchain and confirm the trade history row records the real signature and PnL.
+5 traded with his own Phantom wallet, JCEFueTXmZXYg5TdxymdTGizdVH4s6db15xCiUq6TmZX, on the live site. Falcon-512 identity registered onchain first, tx 2FLPKoeqvVpZ... (full signature not captured). First open attempt failed with AccountNotInitialized 3012 because no margin had been deposited; fixed in the UI the same morning so Place Order auto-deposits the margin shortfall first, live bundle at the time index-RBvk7FdK.js, commit c2c7a9dc. Retry worked. Open long, tx 5k9tsxvkyNMbZrrcu4MVnCDekKjJ1PdtTwCxASSeRUd6Pg9BS7K6NMnAHemvkjgRCjnznN8ifqQwj97XeWTiLWBd, slot 530428754, no error, fee 0.00008 SOL. Program log: OpenPosition, open long size 4785500 at 62650000 on market 0. Position account BhBba9knH1jZVJKWQTQzyJmpFcoVithfJmSNttNC2x5q read back onchain: market 0 SOL-PERP, size 4.7855 SOL long, entry $62.65, collateral 1.1311 SOL, order hash and Falcon signature hash both recorded and non-zero. Explorer: https://explorer.solana.com/tx/5k9tsxvkyNMbZrrcu4MVnCDekKjJ1PdtTwCxASSeRUd6Pg9BS7K6NMnAHemvkjgRCjnznN8ifqQwj97XeWTiLWBd?cluster=devnet.
+
+First close, same day: tx 3YHz9fXFmdjsqwxzCBw1fVKhWcHvoUTV7P7yKNF7TryFNwx1N7rFSzHDaxkXxWt3k42J68hLX96o3PuzK8J9UjP6, slot 530430096, no error, program log ClosePosition pnl +8,387,587 lamports. The collateral field became 1.139487587 SOL while the position account still held 1.1319652 SOL in lamports, because close_position in v1 wrote PnL to the field but moved no lamports. The profit was phantom, and a full withdraw of the field amount would have failed. That is the C1 vault settlement bug, fixed by the upgrade above.
+
+Second trade, same day: long 5.6974 SOL 9x, confirmed in the UI, full open tx not captured. It closed at a loss, collateral 1.1395 SOL down to 1.1194 SOL, about 0.02 SOL lost. The full close tx was not captured.
+
+Current open position: the same position account BhBba9knH1jZVJKWQTQzyJmpFcoVithfJmSNttNC2x5q now holds a short 2.4699 SOL, entry $62.65, in profit about $4.74 at mark $60.73. Account lamports 1.1319652 SOL against a collateral field of 1.119410349 SOL. The new close reconciles the field to balance minus rent, so the 0.0126 SOL excess is recovered into the field and becomes withdrawable when it closes.
+
+Trade history: history rows live in the browser's localStorage, so the onchain close above was verified from chain, but the history row recording the real signature and PnL was not independently verified from chain.
 
 ## Verifier
 

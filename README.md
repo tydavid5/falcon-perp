@@ -8,7 +8,7 @@ FalconPerp is a quantum safe perp DEX on Solana devnet. One generic Anchor progr
 
 Solana Foundation announced Dec 3 2026 that post-quantum asset security lands on mainnet Mar 31 2027, with pre-registered recovery keys in Falcon-512, ML-DSA-44, and SLH-DSA-128s, and transaction v1 raising the limit to 4,096 bytes. Falcon-512 fits, 897 byte pubkey and 666 byte signature. Blueshift published a Falcon implementation for onchain programs May 2 2026, and added ML-DSA to Vector Sep 13 2026. Source: solana.com post-quantum page, see links below.
 
-FalconPerp builds the recovery key idea into trading today: your Falcon-512 key is the recovery key, and no close or withdrawal happens without a Falcon signed intent from it.
+FalconPerp builds the recovery key idea into trading today: your Falcon-512 key is the recovery key, and the program records the Falcon signature hash for every close and withdrawal, with verification done offchain (see Honest limits).
 
 ## How it works
 
@@ -17,7 +17,7 @@ FalconPerp builds the recovery key idea into trading today: your Falcon-512 key 
 3. Deposit SOL collateral into a position PDA for a market. Collateral lives in the position PDA, isolated per market.
 4. Open long or short. The order intent is a canonical string, market, side, size, leverage, nonce. It is signed twice: Ed25519 for the Solana transaction, and Falcon-512 for the order intent. The program records the order payload hash and the Falcon signature hash onchain in the position account.
 5. The vAMM is constant product, x times y equals k, with a mark price posted onchain by update_mark. Funding is the capped difference between mark price and vAMM price.
-6. Close or withdraw only with a fresh Falcon signed intent. The program rejects any close or withdraw with a zero order hash or zero Falcon signature hash.
+6. Close or withdraw with a Falcon signed intent. The program rejects any close or withdraw with a zero order hash or zero Falcon signature hash, and Falcon verification itself is offchain in this build.
 7. Run the quantum drill in the UI. It attempts a withdraw with Ed25519 only and no Falcon signature, and shows the onchain rejection.
 
 ## Honest limits, read this before judging
@@ -25,6 +25,12 @@ FalconPerp builds the recovery key idea into trading today: your Falcon-512 key 
 - Falcon verification in this build is hybrid, not onchain. The program records the order hash and the Falcon signature hash onchain, and the browser plus the public verifier script at scripts/verifier.mjs independently verify the Falcon-512 signature against the registered pubkey. The program does not verify a Falcon signature inside the BPF program. The README, the UI, and the verifier all say this plainly. Do not read this project as claiming onchain Falcon verification.
 - The Falcon implementation used here is @noble/post-quantum Falcon Round 3, not the final FN-DSA standard. Sizes match the task brief, 897 byte pubkey, about 666 byte signature.
 - Mark price: Pyth Hermes now requires an API key since Aug 26 2026, so the frontend reads live prices from CoinGecko and posts the price onchain with update_mark. The Pyth feed IDs below are recorded onchain in each market PDA, and the price source is labelled in the UI. The program does not verify a Pyth pull oracle account in v1.
+- Settlement: closes settle through the market vault. Each vault holds a 1 SOL seed, and a profit bigger than the vault's spendable balance fails the close with VaultInsufficientFunds instead of creating a phantom profit. The collateral field always equals what can actually be withdrawn, the position balance minus rent.
+- Liquidation: equity based, collateral plus unrealized PnL over notional, fires below 5 percent maintenance margin. A wiped-out position can always close at zero. Liquidation is program-level in v1 and un-incentivized: anyone can call it, the liquidator pays the fee and receives nothing, and the seized collateral goes to the market vault. A Liquidate button appears in the UI when a position is below maintenance.
+- Mark bound: update_mark rejects a mark more than 10 percent away from the current vAMM price, so a single bad price cannot grief-liquidate a position. If the live price drifts more than 10 percent from the vAMM price, opens and closes block until a trade moves the vAMM.
+- Funding: the rate shown is indicative and not charged in this build. No instruction ever charges funding.
+- Entry vs exit: entries fill at the vAMM execution price, closes settle at the onchain mark price. The two can differ by the price impact paid on open.
+- Key rotation: re-registering replaces the stored Falcon-512 pubkey. That is how you rotate keys; the offchain verifier checks new intents against the currently registered pubkey.
 - Devnet only, demo only, no mainnet, no real money. Collateral is devnet SOL.
 
 ## Markets
@@ -37,7 +43,7 @@ FalconPerp builds the recovery key idea into trading today: your Falcon-512 key 
 
 Program ID, devnet: 67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ
 
-Deployed to devnet Dec 7 2026, slot 530406204, deploy tx 3GmX9UCpWoRzK5u2z65yFE75UusHvgpjvnLJoiMyUa4TKWH9dbgi88ELm9nzGHYbTGKGmXiFGoQ6Lb1MTuuNWGxT. All three markets are initialized onchain with live marks, the deploy wallet Falcon-512 identity is registered onchain, and a 0.05 SOL deposit was made onchain into the SOL-PERP position. Market PDAs, vault PDAs, and all devnet transaction signatures are in DEPLOYMENT.md.
+Deployed to devnet Dec 7 2026, slot 530406204, deploy tx 3GmX9UCpWoRzK5u2z65yFE75UusHvgpjvnLJoiMyUa4TKWH9dbgi88ELm9nzGHYbTGKGmXiFGoQ6Lb1MTuuNWGxT. All three markets are initialized onchain with live marks, the deploy wallet Falcon-512 identity is registered onchain, and a 0.05 SOL deposit was made onchain into the SOL-PERP position. Market PDAs, vault PDAs, and all devnet transaction signatures are in DEPLOYMENT.md. Upgraded the same day, slot 530512540, deploy tx 41XQmGiip3cV7GVnY7jNkZrMY2evRh5y1GxyqojAbeapnUs4rhYMYupM5CoUf7vfDabBu7LxAA9VQQAQPAjFScpr, with vault settlement, equity-based liquidation, and the 10 percent mark bound. See DEPLOYMENT.md for the verification cycles.
 
 ## Run it
 
@@ -64,7 +70,7 @@ node scripts/verifier.mjs 0
 
 - One generic program, not three programs. Each market is a PDA, so adding a fourth market is one initialize_market call, no redeploy.
 - Isolated margin, so a bad trade in BTC-PERP cannot drain SOL-PERP collateral.
-- Framer Motion for animations, picked because the market switcher, price ticks, and panel transitions need spring based motion with layout animations, and it composes with React state without a separate animation runtime. No heavy animation blocks trading, ticks are opacity and color only, and the layout is responsive down to a narrow mobile viewport with Trade, Positions, and Quantum tabs.
+- Framer Motion for animations, picked because the market switcher, price ticks, and panel transitions need spring based motion with layout animations, and it composes with React state without a separate animation runtime. No heavy animation blocks trading, ticks are opacity and color only, and the layout is responsive down to a narrow mobile viewport with Positions, Open Orders, Trade History, Quantum Safety, and Transactions tabs.
 - Optimistic UI: deposit and trade buttons show a pending state immediately, then confirmed with an explorer link when the devnet transaction lands. Skeleton loading is used instead of blank screens while market and position accounts load.
 
 ## Links
@@ -72,4 +78,4 @@ node scripts/verifier.mjs 0
 - Solana post-quantum: https://solana.com (post-quantum asset security announcement, Dec 3 2026)
 - Pyth price feed IDs: https://pyth.network/developers/price-feed-ids
 - Solana hackathon: https://hackathons.solana.com/hackathons/perps-and-prediction-markets
-- Live demo: see DEPLOYMENT.md
+- Live demo: https://falcon-perp.vercel.app

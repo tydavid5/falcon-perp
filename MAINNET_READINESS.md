@@ -7,7 +7,7 @@ FalconPerp runs on Solana devnet today. It is not a mainnet product, and this no
 - Anchor program deployed to devnet, program ID 67fWPVUhpVhVYYA6JQrLz9RJLdFJuDTDvHdFTy2Si8fJ.
 - Three markets initialized onchain, SOL-PERP, BTC-PERP, ETH-PERP, with live marks posted by update_mark.
 - Falcon-512 identity registration onchain, order intents signed twice, Ed25519 for the transaction and Falcon-512 for the intent, with the order hash and Falcon signature hash recorded onchain.
-- Demo Trading mode in the UI, clearly labelled, for trying the flow without a deployed program.
+- Demo Trading mode in the UI, clearly labelled, for trying the flow without an onchain transaction.
 
 ## What blocks real money
 

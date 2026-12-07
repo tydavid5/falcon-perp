@@ -1257,7 +1257,7 @@
   {
    "code": 6013,
    "name": "MarkOutOfRange",
-   "msg": "Mark is more than 10 percent away from the vAMM price"
+   "msg": "Mark is outside the allowed range, 10 percent per update and 25 percent from the vAMM price"
   }
  ]
 }

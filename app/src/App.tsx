@@ -49,6 +49,33 @@ function vaultPda(id: number) { return pda([Buffer.from("vault"), Buffer.from([i
 function identityPda(owner: PublicKey) { return pda([Buffer.from("identity"), owner.toBuffer()]); }
 function positionPda(id: number, owner: PublicKey) { return pda([Buffer.from("position"), Buffer.from([id]), owner.toBuffer()]); }
 
+// The leverage a position was opened at, per wallet and market, in
+// localStorage. The Position account carries no leverage field, so without
+// this the UI could only guess it from the live slider or from total
+// collateral, and both move after the open. Written on a successful open,
+// cleared on a successful close or liquidation.
+const openLevKey = (addr: string, marketId: number) => `falconperp:openLev:${addr}:${marketId}`;
+function readOpenLev(addr: string | null, marketId: number): number | null {
+  if (!addr) return null;
+  try {
+    const v = localStorage.getItem(openLevKey(addr, marketId));
+    const n = v === null ? NaN : parseInt(v, 10);
+    return Number.isFinite(n) && n >= 1 && n <= 10 ? n : null;
+  } catch { return null; }
+}
+function writeOpenLev(addr: string, marketId: number, lev: number) {
+  try { localStorage.setItem(openLevKey(addr, marketId), String(lev)); } catch { /* leverage memory is a nice to have */ }
+}
+function clearOpenLev(addr: string, marketId: number) {
+  try { localStorage.removeItem(openLevKey(addr, marketId)); } catch { /* already gone */ }
+}
+
+function fmtMarkNow(prices: Record<string, number | null>, base: string): string {
+  const m = MARKETS.find((x) => x.base === base);
+  const v = prices[base];
+  return v === null || !m ? "loading" : fmtUsd(v, m.decimals);
+}
+
 function liqPrice(entry: number, lev: number, isLong: boolean): number {
   const head = 1 / lev - 0.05;
   return isLong ? entry * (1 - head) : entry * (1 + head);
@@ -78,7 +105,10 @@ function VerdictText({ text }: { text: string }) {
 type HistoryStatus = "loading" | "live" | "unavailable";
 
 function usePrices() {
-  const [prices, setPrices] = useState<Record<string, number>>({ SOL: 60.73, BTC: 46034, ETH: 1430.72 });
+  // Prices start as null, not as a stale snapshot, so nothing is ever
+  // shown as live before the first CoinGecko fetch lands. The UI renders
+  // "loading" until then.
+  const [prices, setPrices] = useState<Record<string, number | null>>({ SOL: null, BTC: null, ETH: null });
   const [change24h, setChange24h] = useState<Record<string, number | null>>({ SOL: null, BTC: null, ETH: null });
   const [history, setHistory] = useState<Record<string, number[]>>({ SOL: [], BTC: [], ETH: [] });
   const [historyPts, setHistoryPts] = useState<Record<string, HistPoint[]>>({ SOL: [], BTC: [], ETH: [] });
@@ -431,10 +461,13 @@ function useChartBars(base: string, timeframe: Timeframe, fallbackPts: HistPoint
   return { bars, source, status, chartError };
 }
 
-function PriceTick({ price, decimals, big }: { price: number; decimals: number; big?: boolean }) {
-  const prev = useRef(price);
+// price is null until the first live fetch lands, so the tick renders
+// "loading" instead of a stale placeholder as if it were live.
+function PriceTick({ price, decimals, big }: { price: number | null; decimals: number; big?: boolean }) {
+  const prev = useRef(price ?? 0);
   const [dir, setDir] = useState<0 | 1 | -1>(0);
   useEffect(() => {
+    if (price === null) return;
     if (price > prev.current) setDir(1);
     else if (price < prev.current) setDir(-1);
     else setDir(0);
@@ -448,7 +481,7 @@ function PriceTick({ price, decimals, big }: { price: number; decimals: number; 
       transition={{ duration: 0.3 }}
       className={`font-mono font-bold tabular-nums ${big ? "text-2xl" : "text-sm"}`}
     >
-      ${price.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}
+      {price === null ? "loading" : `$${price.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}`}
     </motion.span>
   );
 }
@@ -469,7 +502,13 @@ function Terminal() {
   const { prices, change24h, history, historyPts, historyPts7, historyPts30, volume24h, source, retryHistory } = usePrices();
   const [marketId, setMarketId] = useState(0);
   const market = MARKETS[marketId];
-  const price = prices[market.base];
+  // price is 0 until the first live fetch lands, and priceLoaded says so.
+  // Every display shows "loading" until then, and every trade guards on
+  // the live price instead of trading on a placeholder.
+  const rawPrice = prices[market.base];
+  const price = rawPrice ?? 0;
+  const priceLoaded = rawPrice !== null && rawPrice > 0;
+  const solPrice = prices.SOL ?? 0;
   const [identity, setIdentity] = useState<FalconIdentity | null>(() => loadFalconIdentity());
   const [registered, setRegistered] = useState(false);
   const [marketState, setMarketState] = useState<MarketState>(null);
@@ -480,7 +519,7 @@ function Terminal() {
   const [orderType, setOrderType] = useState<"market" | "limit">("market");
   const [limitPrice, setLimitPrice] = useState("");
   const [sizeInput, setSizeInput] = useState("0.1");
-  const [usdInput, setUsdInput] = useState((0.1 * 60.73).toFixed(2));
+  const [usdInput, setUsdInput] = useState("");
   const [lev, setLev] = useState(5);
   const [depositInput, setDepositInput] = useState("0.5");
   const [withdrawInput, setWithdrawInput] = useState("0.1");
@@ -513,7 +552,7 @@ function Terminal() {
   const [bottomTab, setBottomTab] = useState<"positions" | "orders" | "history" | "quantum" | "transactions">("positions");
   const [showMarketDetails, setShowMarketDetails] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  // Once the program not deployed banner is dismissed, it stays dismissed
+  // Once the program unreachable banner is dismissed, it stays dismissed
   // for the session, so it never pops back up over the page again.
   const [programNoticeDismissed, setProgramNoticeDismissed] = useState(() => {
     try { return sessionStorage.getItem("falconperp:programNoticeDismissed") === "1"; } catch { return false; }
@@ -546,18 +585,16 @@ function Terminal() {
   const [tpSl, setTpSl] = useState<Record<number, { tp: number | null; sl: number | null; side: "long" | "short"; lev: number }>>({});
   const [bookTab, setBookTab] = useState<"book" | "trades">("book");
   const [pctSize, setPctSize] = useState(0);
-  const [nowMs, setNowMs] = useState(Date.now());
   const [mode, setMode] = useState<"demo" | "onchain">("demo");
   const [demo, setDemo] = useState<DemoState | null>(null);
   const demoRef = useRef<DemoState | null>(null);
   demoRef.current = demo;
   const pricesRef = useRef(prices);
   pricesRef.current = prices;
-  useEffect(() => { const t = setInterval(() => setNowMs(Date.now()), 1000); return () => clearInterval(t); }, []);
 
   const programErrorRef = useRef<string | null>(null);
   const programBlockedNotice = "The FalconPerp program could not be reached on devnet, so this cannot complete onchain right now. The chart, prices, and offchain Falcon signing still work. Check your connection and try again.";
-  // The two wordings that set the top banner for the undeployed program.
+  // The two wordings that set the top banner for the unreachable program.
   // The banner is an Onchain mode message only: it never shows over Demo
   // Trading, where trading works, and never again in a session once it is
   // dismissed. Demo confirmations use other notice text and are unaffected.
@@ -635,8 +672,8 @@ function Terminal() {
     return () => clearTimeout(t);
   }, [drillResult]);
 
-  // Demo Trading is the default while the program is undeployed. The moment
-  // the program check confirms a deploy, switch to Onchain automatically.
+  // Demo Trading is the default while the program is unreachable. The moment
+  // the program check confirms it is reachable, switch to Onchain automatically.
   useEffect(() => {
     if (programDeployed === true) setMode("onchain");
   }, [programDeployed]);
@@ -676,6 +713,20 @@ function Terminal() {
     if (!demo || !wallet.publicKey) return;
     try { localStorage.setItem(`falconperp:demo:${wallet.publicKey.toBase58()}`, JSON.stringify(demo)); } catch { /* private mode or quota, demo still works for the session */ }
   }, [demo, wallet.publicKey]);
+
+  // The USD size box starts empty and fills from the live SOL price the
+  // first time prices land, so it never defaults from a stale snapshot.
+  const usdSeededRef = useRef(false);
+  useEffect(() => {
+    if (usdSeededRef.current || usdInput !== "") return;
+    const sol = prices.SOL;
+    if (sol === null) return;
+    const size = parseFloat(sizeInput);
+    if (Number.isFinite(size) && size > 0) {
+      setUsdInput((size * sol).toFixed(2));
+      usdSeededRef.current = true;
+    }
+  }, [prices.SOL, sizeInput, usdInput]);
 
   const refresh = useCallback(async () => {
     if (!program || !wallet.publicKey) { setLoading(false); return; }
@@ -733,6 +784,10 @@ function Terminal() {
       let msg = e instanceof Error ? e.message.slice(0, 200) : "Transaction failed.";
       if (/AccountNotInitialized|3012/.test(msg)) msg = "No margin deposited for this market yet. Deposit SOL first, then place the order.";
       if (/NoOpenPosition|6008/.test(msg)) msg = "No open position in this market to close.";
+      if (/PositionAlreadyOpen|6007/.test(msg)) msg = "You already have an open position in this market. Close it first, one position per market.";
+      if (/NotLiquidatable|6010/.test(msg)) msg = "Position is not below maintenance onchain yet. The onchain mark may differ from the live price, try again after the next mark update.";
+      if (/VaultInsufficientFunds|6012/.test(msg)) msg = "The market vault does not hold enough to pay this out. Nothing moved, the position is still open.";
+      if (/MarkOutOfRange|6013/.test(msg)) msg = "The live price is more than 10 percent from the vAMM price, so the mark update was rejected. A trade must move the vAMM first.";
       updateTx(t, { status: "failed", error: msg });
       setNotice(msg);
       if (label.startsWith("Deposit") || label.startsWith("Withdraw")) setMarginError(msg);
@@ -760,7 +815,7 @@ function Terminal() {
       setNotice(`DEMO Falcon-512 identity registered locally: ${shortHex(toHex(id.publicKey), 16)}, 897 byte pubkey, created in this browser. Switch to Onchain above to register onchain. No onchain transaction, no explorer link.`);
       return;
     }
-    if (programDeployed === false) { showHint("register", "Program not deployed yet, registration opens when the deploy lands. Switch to Demo Trading above to test it as a labelled simulation."); return; }
+    if (programDeployed === false) { showHint("register", "The onchain program could not be reached, registration cannot complete onchain right now. Switch to Demo Trading above to test it as a labelled simulation."); return; }
     setRegisterError(null);
     const err = await withProgram("Register Falcon-512 identity", async (prog) => {
       // The IDL declares the pubkey arg as bytes, and Anchor 0.31 encodes
@@ -789,7 +844,7 @@ function Terminal() {
       setNotice(`DEMO deposit: ${amount} SOL moved from your demo wallet balance to demo margin. No onchain transaction.`);
       return;
     }
-    if (programDeployed === false) { setMarginError("Program not deployed yet. Deposit opens when the deploy lands."); return; }
+    if (programDeployed === false) { setMarginError("The onchain program could not be reached. Deposit cannot complete onchain right now."); return; }
     setLastMarginAction("deposit");
     setMarginError(null);
     await withProgram(`Deposit ${amount} SOL`, async (prog) => {
@@ -800,6 +855,10 @@ function Terminal() {
   };
 
   const syncMark = async (prog: Program) => {
+    // Never post a placeholder as a price. The mark sync is what open,
+    // close, and liquidate all run first, so a null price blocks the trade
+    // here with a plain message instead of posting 0 onchain.
+    if (rawPrice === null || rawPrice <= 0) throw new Error("Live price is still loading, try again in a second.");
     return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).updateMark(marketId, new BN(Math.round(price * 1e6)) as never)
       .accounts({ market: marketPda(marketId), updater: wallet.publicKey! } as any)
       .rpc();
@@ -814,6 +873,7 @@ function Terminal() {
         demoClosePosition(pos.id, "reduce only close");
         return;
       }
+      if (rawPrice === null) { showHint("placeOrder", "Live prices are still loading, try again in a second."); return; }
       const size = parseFloat(sizeInput);
       if (!size || size <= 0) { showHint("placeOrder", "Enter a size above 0 first."); return; }
       const tp = parseFloat(tpInput);
@@ -839,12 +899,18 @@ function Terminal() {
       if (demoOpenPosition(side, size, price, lev, tpV, slV)) setNotice(`DEMO ${side} ${size.toFixed(4)} ${market.base} ${lev}x filled at the mark ${fmtUsd(price, market.decimals)}. No onchain transaction.`);
       return;
     }
-    if (programDeployed === false) { showHint("placeOrder", "Program not deployed yet, this opens when the deploy lands. Switch to Demo Trading above to trade now."); return; }
+    if (rawPrice === null) { showHint("placeOrder", "Live prices are still loading, try again in a second."); return; }
+    if (programDeployed === false) { showHint("placeOrder", "The onchain program could not be reached, trading cannot complete onchain right now. Switch to Demo Trading above to trade now."); return; }
     if (reduceOnly) {
       if (!position || position.size === 0) { showHint("placeOrder", "Reduce Only is on and you have no open position to reduce. Turn Reduce Only off to open a new trade."); return; }
       await closeTrade();
       return;
     }
+    // One position per market. Check before the auto-deposit, so an open
+    // on top of an existing position never pays for a deposit first and
+    // then fails with a raw PositionAlreadyOpen error.
+    if (position && position.size !== 0) { showHint("placeOrder", `You already have an open position in ${market.symbol}. Close it first, one position per market.`); return; }
+    if (rawPrice === null) { showHint("placeOrder", "Live prices are still loading, try again in a second."); return; }
     const id = await ensureIdentity();
     if (!id || !registered) { showHint("placeOrder", "Create and register your Falcon-512 identity first, in the Quantum Safety tab below."); return; }
     if (orderType === "limit") {
@@ -887,7 +953,7 @@ function Terminal() {
     const tp = parseFloat(tpInput);
     const sl = parseFloat(slInput);
     setTpSl((t) => ({ ...t, [marketId]: { tp: Number.isFinite(tp) && tp > 0 ? tp : null, sl: Number.isFinite(sl) && sl > 0 ? sl : null, side, lev } }));
-    await withProgram(`Open ${side} ${size} ${market.base} ${lev}x`, async (prog) => {
+    const openErr = await withProgram(`Open ${side} ${size} ${market.base} ${lev}x`, async (prog) => {
       await syncMark(prog);
       return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).openPosition(
         marketId, side === "long", new BN(Math.round(size * 1e6)) as never, lev, [...intent.orderHash] as never, [...intent.signatureHash] as never
@@ -896,6 +962,9 @@ function Terminal() {
         identity: identityPda(wallet.publicKey!), owner: wallet.publicKey!,
       } as any).rpc();
     });
+    // Record the open leverage for the Positions table and history, so the
+    // shown liquidation price and margin never follow the live slider.
+    if (!openErr && wallet.publicKey) writeOpenLev(wallet.publicKey.toBase58(), marketId, lev);
   };
 
   const closeTrade = async () => {
@@ -913,6 +982,7 @@ function Terminal() {
     const prevPos = position;
     const prevTpSl = tpSl[marketId];
     const exitPrice = price;
+    const storedLev = wallet.publicKey ? readOpenLev(wallet.publicKey.toBase58(), marketId) : null;
     setTpSl((t) => { const n = { ...t }; delete n[marketId]; return n; });
     const payload = `falcon-perp|market:${marketId}|close|nonce:${Date.now()}`;
     const intent = await signIntent(id, payload);
@@ -928,6 +998,9 @@ function Terminal() {
         vault: vaultPda(marketId), systemProgram: SystemProgram.programId,
       } as any).rpc();
     }, (sig) => { closeSig = sig; });
+    if (!err) {
+      if (wallet.publicKey) clearOpenLev(wallet.publicKey.toBase58(), marketId);
+    }
     if (!err && prevPos && prevPos.size !== 0) {
       const side = prevPos.size > 0 ? "long" : "short";
       const absSize = Math.abs(prevPos.size);
@@ -935,7 +1008,7 @@ function Terminal() {
       const pnlSol = pnlUsd / (pricesRef.current.SOL || 1);
       const notional = absSize * prevPos.entryPrice;
       const marginUsd = Math.max(prevPos.collateral * (pricesRef.current.SOL || 1), 0.000001);
-      const lev = prevTpSl ? prevTpSl.lev : Math.min(10, Math.max(1, Math.round(notional / marginUsd)));
+      const lev = storedLev ?? (prevTpSl ? prevTpSl.lev : Math.min(10, Math.max(1, Math.round(notional / marginUsd))));
       recordTrade({
         id: `close-${Date.now()}`, market: market.symbol, side, size: absSize,
         entryPrice: prevPos.entryPrice, exitPrice, pnlSol, pnlUsd,
@@ -945,6 +1018,53 @@ function Terminal() {
         orderHash: shortHex(toHex(intent.orderHash), 12),
         falconSigHash: shortHex(toHex(intent.signatureHash), 12),
       });
+    }
+  };
+
+  // Liquidate an underwater position. Anyone can call it, the program pays
+  // nobody for it in v1: the liquidator pays the fee and receives nothing,
+  // the seized collateral goes to the market vault. The mark is synced
+  // first, the same as open and close, so the onchain check reads the live
+  // price. If the onchain mark still has the position above maintenance,
+  // the program rejects with NotLiquidatable and the plain message says so.
+  const liquidateTrade = async () => {
+    if (mode !== "onchain") return;
+    if (programDeployed === false) { setNotice(programBlockedNotice); return; }
+    if (!position || position.size === 0) { setNotice(`No open position in ${market.symbol} to liquidate.`); return; }
+    const prevPos = position;
+    const prevTpSl = tpSl[marketId];
+    const exitPrice = price;
+    const storedLev = wallet.publicKey ? readOpenLev(wallet.publicKey.toBase58(), marketId) : null;
+    setTpSl((t) => { const n = { ...t }; delete n[marketId]; return n; });
+    let liquidateSig: string | null = null;
+    const err = await withProgram(`Liquidate ${market.base} position`, async (prog) => {
+      await syncMark(prog);
+      return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).liquidate(
+        marketId
+      ).accounts({
+        market: marketPda(marketId), solMarket: marketPda(0), position: positionPda(marketId, wallet.publicKey!),
+        vault: vaultPda(marketId), liquidator: wallet.publicKey!, systemProgram: SystemProgram.programId,
+      } as any).rpc();
+    }, (sig) => { liquidateSig = sig; });
+    if (!err) {
+      if (wallet.publicKey) clearOpenLev(wallet.publicKey.toBase58(), marketId);
+      if (prevPos && prevPos.size !== 0) {
+        const side = prevPos.size > 0 ? "long" : "short";
+        const absSize = Math.abs(prevPos.size);
+        const pnlUsd = side === "long" ? absSize * (exitPrice - prevPos.entryPrice) : absSize * (prevPos.entryPrice - exitPrice);
+        const pnlSol = pnlUsd / (pricesRef.current.SOL || 1);
+        const notional = absSize * prevPos.entryPrice;
+        const marginUsd = Math.max(prevPos.collateral * (pricesRef.current.SOL || 1), 0.000001);
+        const lev = storedLev ?? (prevTpSl ? prevTpSl.lev : Math.min(10, Math.max(1, Math.round(notional / marginUsd))));
+        recordTrade({
+          id: `liquidate-${Date.now()}`, market: market.symbol, side, size: absSize,
+          entryPrice: prevPos.entryPrice, exitPrice, pnlSol, pnlUsd,
+          leverage: lev, collateralSol: prevPos.collateral,
+          openedAt: prevPos.openedAt || Date.now(), closedAt: Date.now(), sig: liquidateSig, demo: false,
+          reason: "liquidated",
+        });
+      }
+      setNotice(`Position liquidated at ${fmtUsd(exitPrice, market.decimals)}. The remaining collateral went to the ${market.symbol} market vault. No liquidator reward in v1.`);
     }
   };
 
@@ -965,7 +1085,7 @@ function Terminal() {
       setNotice(`DEMO withdraw: ${amount} SOL moved back to your demo wallet balance. No onchain transaction.`);
       return;
     }
-    if (programDeployed === false) { setMarginError("Program not deployed yet. Withdraw opens when the deploy lands."); return; }
+    if (programDeployed === false) { setMarginError("The onchain program could not be reached. Withdraw cannot complete onchain right now."); return; }
     const id = identity;
     if (!id || !registered) { setMarginError("Register your Falcon-512 identity first."); return; }
     const payload = `falcon-perp|market:${marketId}|withdraw:${Math.round(amount * LAMPORTS)}|nonce:${Date.now()}`;
@@ -997,8 +1117,10 @@ function Terminal() {
     const mid = marketIdOverride ?? marketId;
     const m = MARKETS[mid];
     if (d.positions.some((p) => p.marketId === mid)) { showHint("placeOrder", `You already have an open DEMO position in ${m.symbol}. Close it first, Demo Trading holds one position per market.`); return false; }
+    const solPrice = pricesRef.current.SOL;
+    if (solPrice === null) { showHint("placeOrder", "Live prices are still loading, try again in a second."); return false; }
     const marginUsd = (size * entryPrice) / lev;
-    const marginSol = marginUsd / (pricesRef.current.SOL || 1);
+    const marginSol = marginUsd / solPrice;
     if (marginSol > d.marginSol) { showHint("placeOrder", `Not enough demo margin. You need ${marginSol.toFixed(4)} SOL, you have ${d.marginSol.toFixed(4)} SOL in demo margin. Deposit SOL in Demo Trading first.`); return false; }
     const pos: DemoPosition = { id: demoId(), marketId: mid, side, size, entryPrice, collateralSol: marginSol, leverage: lev, tp, sl, openedAt: Date.now() };
     setDemo((prev) => prev ? { ...prev, marginSol: prev.marginSol - marginSol, positions: [...prev.positions, pos] } : prev);
@@ -1017,8 +1139,10 @@ function Terminal() {
     if (!pos) return;
     const m = MARKETS[pos.marketId];
     const mark = pricesRef.current[m.base];
+    const solPrice = pricesRef.current.SOL;
+    if (mark === null || solPrice === null) { setNotice("Live prices are still loading, try again in a second."); return; }
     const pnlUsd = pos.side === "long" ? pos.size * (mark - pos.entryPrice) : pos.size * (pos.entryPrice - mark);
-    const pnlSol = pnlUsd / (pricesRef.current.SOL || 1);
+    const pnlSol = pnlUsd / solPrice;
     const returned = Math.max(0, pos.collateralSol + pnlSol);
     recordTrade({
       id: pos.id, market: m.symbol, side: pos.side, size: pos.size,
@@ -1062,6 +1186,7 @@ function Terminal() {
     for (const o of d.orders) {
       const m = MARKETS[o.marketId];
       const mark = pricesRef.current[m.base];
+      if (mark === null) continue;
       const crosses = o.side === "long" ? mark <= o.limitPrice : mark >= o.limitPrice;
       if (!crosses) continue;
       const ok = demoOpenPosition(o.side, o.size, mark, o.leverage, o.tp, o.sl, o.marketId);
@@ -1076,6 +1201,7 @@ function Terminal() {
     for (const p of d.positions) {
       const m = MARKETS[p.marketId];
       const mark = pricesRef.current[m.base];
+      if (mark === null) continue;
       const liq = liqPrice(p.entryPrice, p.leverage, p.side === "long");
       if ((p.side === "long" && mark <= liq) || (p.side === "short" && mark >= liq)) { demoClosePosition(p.id, "liquidated"); continue; }
       if (p.tp !== null && ((p.side === "long" && mark >= p.tp) || (p.side === "short" && mark <= p.tp))) { demoClosePosition(p.id, "take profit hit"); continue; }
@@ -1083,6 +1209,15 @@ function Terminal() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prices, mode, demo]);
+
+  // The demo withdraw rule, mirroring the program's MissingFalconIntent
+  // check: a withdraw with a zero order hash or a zero Falcon signature
+  // hash is refused. The demo drill evaluates this rule for real instead
+  // of printing a hardcoded pass.
+  const demoWithdrawRule = (orderHash: ArrayLike<number>, falconSigHash: ArrayLike<number>): string | null => {
+    const isZero = (a: ArrayLike<number>) => Array.from(a).every((b) => b === 0);
+    return isZero(orderHash) || isZero(falconSigHash) ? "MissingFalconIntent (6006)" : null;
+  };
 
   const runDrill = async () => {
     if (!wallet.publicKey) { setDrillResult("Connect a wallet first."); return; }
@@ -1097,8 +1232,19 @@ function Terminal() {
       const id = await ensureIdentity();
       const lines: string[] = [];
       let passed = 0;
-      lines.push(`Step 1 PASSED, BLOCKED AS DESIGNED: Ed25519 only withdraw of 0.001 SOL from demo margin was rejected, a Falcon-512 signature is required. Demo margin unchanged at ${before.toFixed(4)} SOL. This is the protection working, not an error.`);
-      passed += 1;
+      // Step 1 actually runs the withdraw rule: an Ed25519 only withdraw
+      // carries zero hashes, and the rule refuses it. The demo margin is
+      // read before and after, so the unchanged balance is measured, not
+      // asserted.
+      const zeroHash = new Array(32).fill(0);
+      const ruleErr = demoWithdrawRule(zeroHash, zeroHash);
+      const after = demoRef.current ? demoRef.current.marginSol : 0;
+      if (ruleErr) {
+        lines.push(`Step 1 PASSED, BLOCKED AS DESIGNED: Ed25519 only withdraw of 0.001 SOL from demo margin was refused by the same rule the program enforces (${ruleErr}), a Falcon-512 signature is required. Demo margin unchanged at ${before.toFixed(4)} SOL, still ${after.toFixed(4)} SOL after the attempt. This is the protection working, not an error.`);
+        passed += 1;
+      } else {
+        lines.push("Step 1 FAILED: Ed25519 only withdraw of 0.001 SOL from demo margin was not refused by the withdraw rule, do not trust this build.");
+      }
       if (id) {
         const payload = `falcon-perp|demo-drill|nonce:${Date.now()}`;
         const intent = await signIntent(id, payload);
@@ -1130,7 +1276,7 @@ function Terminal() {
       setDrillResult(lines.join("\n"));
       return;
     }
-    if (programDeployed === false) { setDrillResult("Drill BLOCKED, not a pass or a fail: the drill needs the deployed program to reject the withdraw. The program is not on devnet yet, so the drill cannot run right now."); return; }
+    if (programDeployed === false) { setDrillResult("Drill BLOCKED, not a pass or a fail: the drill needs the deployed program to reject the withdraw. The program could not be reached on devnet, so the drill cannot run right now."); return; }
     if (programDeployed !== true) { setDrillResult("Drill BLOCKED, not a pass or a fail: the program status could not be confirmed because devnet did not answer, so the drill cannot run right now."); return; }
     if (!program) { setDrillResult("Drill BLOCKED: the onchain program failed to load, so the drill cannot run right now."); return; }
     setDrillResult("Running drill, attempting a withdraw with Ed25519 only, no Falcon signature...");
@@ -1143,15 +1289,20 @@ function Terminal() {
       setDrillResult("Drill FAILED: the Ed25519 only withdraw went through. Do not trust this build.");
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      // Only a real program rejection counts as a pass. A program rejection
-      // names the program in the error: a custom program error, an
-      // AnchorError, a simulation failure, or a failed program invocation.
-      // Anything else, a missing Buffer, a ReferenceError, a TypeError, a
-      // network or timeout failure, a wallet rejection, or an account that
-      // was never found, is a client side error, not a program rejection,
-      // and must never be reported as "blocked as designed".
-      if (/custom program error|AnchorError|Error Code|Program failed to complete|simulation failed|invalid account data|Cross-program invocation|InstructionFallback|Program .* failed/i.test(msg)) {
+      // Only the program evaluating the zero-hash check counts as a pass.
+      // That is error 6006, MissingFalconIntent. A missing position
+      // account (3012) or an open position (6007) fails the withdraw
+      // before the program ever looks at the hashes, so those are BLOCKED,
+      // not a pass. Any other program rejection is BLOCKED too, with the
+      // reason shown, and a client side error is BLOCKED as before.
+      if (/MissingFalconIntent|6006|0x1776/.test(msg)) {
         setDrillResult(`Drill PASSED, BLOCKED AS DESIGNED: the program rejected the Ed25519 only withdraw with: ${msg.slice(0, 220)}`);
+      } else if (/AccountNotInitialized|3012|0xbc4/i.test(msg)) {
+        setDrillResult("Drill BLOCKED, not a pass or a fail: there is no position account to test against yet. Open or close a position first so the drill has a position to test against.");
+      } else if (/PositionAlreadyOpen|6007|0x1777/.test(msg)) {
+        setDrillResult("Drill BLOCKED, not a pass or a fail: a position is open, so the withdraw cannot run. Close the position first so the drill has a position to test against.");
+      } else if (/custom program error|AnchorError|Error Code|Program failed to complete|simulation failed|invalid account data|Cross-program invocation|InstructionFallback|Program .* failed/i.test(msg)) {
+        setDrillResult(`Drill BLOCKED, not a pass or a fail: the program rejected the withdraw for another reason, not the missing Falcon intent: ${msg.slice(0, 220)}`);
       } else {
         setDrillResult(`Drill BLOCKED, not a pass or a fail: the drill could not run, the error came from this browser or the wallet, not from the program: ${msg.slice(0, 220)}`);
       }
@@ -1184,7 +1335,16 @@ function Terminal() {
   const notional = sizeNum * price;
   const margin = notional / lev;
   const pnl = position && position.size !== 0 ? position.size * (price - position.entryPrice) : 0;
-  const liq = position && position.size !== 0 ? liqPrice(position.entryPrice, lev, position.size > 0) : liqPrice(price, lev, side === "long");
+  // The leverage the open position was opened at: the stored value when
+  // this browser opened it, otherwise inferred from notional over
+  // collateral, never the live slider. The slider only previews a new
+  // order while no position is open.
+  const storedOpenLev = wallet.publicKey ? readOpenLev(wallet.publicKey.toBase58(), marketId) : null;
+  const inferredLev = position && position.size !== 0
+    ? Math.min(10, Math.max(1, Math.round((Math.abs(position.size) * position.entryPrice) / Math.max(position.collateral * solPrice, 0.000001))))
+    : null;
+  const positionLev = position && position.size !== 0 ? (storedOpenLev ?? inferredLev ?? lev) : lev;
+  const liq = position && position.size !== 0 ? liqPrice(position.entryPrice, positionLev, position.size > 0) : liqPrice(price, lev, side === "long");
   const funding = marketState ? marketState.fundingRateBps : 0;
   const hist = history[market.base] || [];
   const histChange = hist.length > 1 ? ((hist[hist.length - 1] - hist[0]) / hist[0]) * 100 : null;
@@ -1194,17 +1354,24 @@ function Terminal() {
   const vol24 = volume24h[market.base];
   const oiNotional = marketState ? (marketState.totalLong + marketState.totalShort) * price : 0;
   const posSide = position && position.size !== 0 ? (position.size > 0 ? "long" : "short") : null;
-  const posMargin = position && position.size !== 0 ? (Math.abs(position.size) * position.entryPrice) / lev : 0;
+  const posMargin = position && position.size !== 0 ? (Math.abs(position.size) * position.entryPrice) / positionLev : 0;
+  // Equity over notional, the same ratio the program liquidates on:
+  // collateral plus unrealized PnL, over notional, in bps. Maintenance is
+  // 500 bps. The program reads the onchain mark, this reads the live
+  // price, so the button can show a position the program would not
+  // liquidate yet; the program error then says so in plain words.
+  const equityUsd = position ? position.collateral * solPrice + pnl : 0;
+  const equityNotional = position ? Math.abs(position.size) * price : 0;
+  const equityRatioBps = position && position.size !== 0 && equityNotional > 0 ? (equityUsd * 10000) / equityNotional : 10000;
+  const isLiquidatable = position !== null && position.size !== 0 && equityRatioBps < 500;
   const curTpSl = tpSl[marketId];
   // What the UI shows as registered: the onchain flag in Onchain mode, the
   // local DEMO flag in Demo Trading mode. Demo registration is never shown
   // as an onchain registration.
   const isRegistered = mode === "demo" ? demoRegistered : registered;
   const demoLockedSol = demo ? demo.positions.reduce((s, p) => s + p.collateralSol, 0) : 0;
-  const demoFreeMarginUsd = mode === "demo" ? Math.max(0, (demo?.marginSol || 0) - demoLockedSol) * prices.SOL : 0;
-  const availMarginUsd = mode === "demo" ? demoFreeMarginUsd : (position?.collateral || 0) * prices.SOL;
-  const secsToFunding = 3600 - Math.floor((nowMs / 1000) % 3600);
-  const fundingCountdown = `${String(Math.floor(secsToFunding / 60)).padStart(2, "0")}:${String(secsToFunding % 60).padStart(2, "0")}`;
+  const demoFreeMarginUsd = mode === "demo" ? Math.max(0, (demo?.marginSol || 0) - demoLockedSol) * solPrice : 0;
+  const availMarginUsd = mode === "demo" ? demoFreeMarginUsd : (position?.collateral || 0) * solPrice;
 
   // Share PnL from an open position. The card is the same one Trade
   // History uses, drawn by src/shareCard.ts, with the position's live
@@ -1223,6 +1390,7 @@ function Terminal() {
   const shareDemoPosition = async (p: DemoPosition) => {
     const m = MARKETS[p.marketId];
     const mark = prices[m.base];
+    if (mark === null) { setNotice("Live prices are still loading, try again in a second."); return; }
     const pnlUsd = p.side === "long" ? p.size * (mark - p.entryPrice) : p.size * (p.entryPrice - mark);
     await shareCard(p.id, {
       id: p.id,
@@ -1253,7 +1421,7 @@ function Terminal() {
       pnlSol: pnl / (prices.SOL || 1),
       pnlUsd: pnl,
       pnlLabel: "Unrealized PnL",
-      leverage: lev,
+      leverage: positionLev,
       demo: false,
       open: true,
     });
@@ -1324,16 +1492,18 @@ function Terminal() {
   return (
     <div className="flex min-h-screen flex-col bg-[#0a0e14] text-[#e6e9ef]">
       <header className="sticky top-0 z-40 border-b border-[#1c2330] bg-[#0a0e14]/95 backdrop-blur">
-        <div className="flex items-center gap-2 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2">
           <div className="flex shrink-0 items-center gap-2">
             <img src="/falcon-mark.png" alt="FalconPerp logo, a white falcon head" className="h-8 w-8 shrink-0" draggable={false} />
-            <span className="leading-none">
+            <span className="hidden leading-none sm:block">
               <span className="block text-[15px] font-black tracking-wide text-white">FALCON</span>
               <span className="block text-[10px] font-bold tracking-[0.42em] text-[#5C26FA]">PERPS</span>
             </span>
             <span className="hidden rounded border border-amber-400/40 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 sm:inline">DEVNET, DEMO ONLY, NO REAL MONEY</span>
           </div>
-          <nav className="flex min-w-0 flex-1 items-stretch gap-1 overflow-x-auto">
+          {/* Market tabs get their own full-width row below 640px, so the
+              header never squeezes them to zero width on a phone. */}
+          <nav className="flex min-w-0 items-stretch gap-1 overflow-x-auto max-sm:order-3 max-sm:basis-full sm:flex-1">
             {MARKETS.map((m) => {
               const p = prices[m.base];
               const ch = change24h[m.base];
@@ -1344,14 +1514,14 @@ function Terminal() {
                   {active && <motion.span layoutId="market-tab" className="absolute inset-x-0 top-0 h-0.5 bg-[#AB9FF2]" />}
                   <span className={`block text-xs font-bold ${active ? "text-white" : "text-zinc-400"}`}>{m.symbol}</span>
                   <span className="flex items-center gap-2 font-mono text-[11px]">
-                    <span className="text-zinc-300">${p.toLocaleString("en-US", { maximumFractionDigits: m.decimals })}</span>
+                    {p === null ? <span className="text-zinc-500">loading</span> : <span className="text-zinc-300">${p.toLocaleString("en-US", { maximumFractionDigits: m.decimals })}</span>}
                     <span className={ch === null ? "text-zinc-500" : ch >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}>{ch === null ? "n/a" : `${ch >= 0 ? "+" : ""}${ch.toFixed(2)}%`}</span>
                   </span>
                 </TapButton>
               );
             })}
           </nav>
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="ml-auto flex shrink-0 items-center gap-2">
             <div className="flex shrink-0 items-center rounded-md bg-[#0d1117] p-0.5" title="Demo Trading fills at the live mark price with local bookkeeping, no onchain transactions. Onchain mode uses the deployed program.">
               {(["demo", "onchain"] as const).map((m) => (
                 <TapButton key={m} onClick={() => setMode(m)} className={`rounded px-2 py-1 text-[11px] font-bold ${mode === m ? "bg-[#AB9FF2] text-black" : "text-zinc-400 hover:text-zinc-200"}`}>{m === "demo" ? "Demo Trading" : "Onchain"}</TapButton>
@@ -1362,7 +1532,7 @@ function Terminal() {
               title={isRegistered ? (mode === "demo" ? "Falcon-512 identity DEMO registered locally in this browser. Tap for details." : "Falcon-512 identity registered onchain. Tap for details.") : "Falcon-512 not registered: no Falcon-512 keypair has been created in this browser and registered yet. Tap for details."}
               className={`hidden items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold md:flex ${isRegistered ? "bg-[#AB9FF2]/10 text-[#AB9FF2]" : "bg-white/5 text-zinc-400 hover:text-zinc-200"}`}>
               {isRegistered ? <FalconMark className="h-3.5 w-3.5" /> : <span className="h-2 w-2 rounded-full bg-zinc-500" />}
-              Falcon-512 {isRegistered ? (mode === "demo" ? "DEMO registered" : "verified") : "not registered"}
+              Falcon-512 {isRegistered ? (mode === "demo" ? "DEMO registered" : "registered") : "not registered"}
             </TapButton>
             <WalletMultiButton className="!h-8 !rounded-md !bg-[#AB9FF2] !text-sm !font-bold !text-black" />
           </div>
@@ -1402,11 +1572,11 @@ function Terminal() {
                   </div>
                   <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
                     <span className="text-[10px] leading-tight text-zinc-500">Mark price</span>
-                    <PriceTick price={price} decimals={market.decimals} big />
+                    <PriceTick price={rawPrice} decimals={market.decimals} big />
                   </div>
                   <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
                     <span className="text-[10px] leading-tight text-zinc-500">Index, CoinGecko</span>
-                    <span className="font-mono text-xs text-zinc-300">{fmtUsd(price, market.decimals)}</span>
+                    <span className="font-mono text-xs text-zinc-300">{priceLoaded ? fmtUsd(price, market.decimals) : "loading"}</span>
                   </div>
                   <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
                     <span className="text-[10px] leading-tight text-zinc-500">24h change</span>
@@ -1427,7 +1597,7 @@ function Terminal() {
                     <span className="font-mono text-xs text-zinc-300">{vol24 !== null ? fmtCompact(vol24) : "loading"}</span>
                   </div>
                   <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4">
-                    <span className="text-[10px] leading-tight text-zinc-500">Funding, next in {fundingCountdown}</span>
+                    <span className="text-[10px] leading-tight text-zinc-500">Funding, indicative (not charged)</span>
                     <span className={`font-mono text-xs ${marketState ? (funding >= 0 ? "text-[#00c896]" : "text-[#f6465d]") : "text-zinc-300"}`}>{marketState ? `${funding} bps/h, cap 100` : "-"}</span>
                   </div>
                   <div className="flex flex-col justify-center border-l border-[#1c2330] pl-4" title={marketState ? "Reads from the onchain market account, live." : "Connect a wallet to read the onchain market account."}>
@@ -1509,7 +1679,7 @@ function Terminal() {
                             {demo.positions.map((p) => {
                               const m = MARKETS[p.marketId];
                               const mark = prices[m.base];
-                              const pnlUsd = p.side === "long" ? p.size * (mark - p.entryPrice) : p.size * (p.entryPrice - mark);
+                              const pnlUsd = mark === null ? null : p.side === "long" ? p.size * (mark - p.entryPrice) : p.size * (p.entryPrice - mark);
                               const liqP = liqPrice(p.entryPrice, p.leverage, p.side === "long");
                               return (
                                 <tr key={p.id} className="border-t border-[#1c2330] transition-colors hover:bg-white/[0.03]">
@@ -1517,10 +1687,10 @@ function Terminal() {
                                   <td className={`py-2 pr-3 font-mono font-bold ${p.side === "long" ? "text-[#00c896]" : "text-[#f6465d]"}`}>{p.side === "long" ? "Long" : "Short"}</td>
                                   <td className="py-2 pr-3 text-right font-mono">{p.size.toFixed(4)} {m.base}</td>
                                   <td className="py-2 pr-3 text-right font-mono">{fmtUsd(p.entryPrice, m.decimals)}</td>
-                                  <td className="py-2 pr-3 text-right font-mono">{fmtUsd(mark, m.decimals)}</td>
-                                  <td className={`py-2 pr-3 text-right font-mono ${pnlUsd >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>${pnlUsd.toFixed(2)}</td>
+                                  <td className="py-2 pr-3 text-right font-mono">{mark === null ? "loading" : fmtUsd(mark, m.decimals)}</td>
+                                  <td className={`py-2 pr-3 text-right font-mono ${pnlUsd === null ? "text-zinc-500" : pnlUsd >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>{pnlUsd === null ? "loading" : `$${pnlUsd.toFixed(2)}`}</td>
                                   <td className="py-2 pr-3 text-right font-mono">{fmtUsd(liqP, m.decimals)}</td>
-                                  <td className="py-2 pr-3 text-right font-mono">${(p.collateralSol * prices.SOL).toFixed(2)}</td>
+                                  <td className="py-2 pr-3 text-right font-mono">{solPrice > 0 ? `$${(p.collateralSol * solPrice).toFixed(2)}` : "loading"}</td>
                                   <td className="py-2 pr-3 text-right font-mono">{p.tp ? fmtUsd(p.tp, m.decimals) : "none"}</td>
                                   <td className="py-2 pr-3 text-right font-mono">{p.sl ? fmtUsd(p.sl, m.decimals) : "none"}</td>
                                   <td className="py-2 pr-3 text-right font-mono">{p.collateralSol.toFixed(4)} SOL</td>
@@ -1582,8 +1752,8 @@ function Terminal() {
                               <td className={`py-2 pr-3 font-mono font-bold ${posSide === "long" ? "text-[#00c896]" : "text-[#f6465d]"}`}>{posSide === "long" ? "Long" : "Short"}</td>
                               <td className="py-2 pr-3 text-right font-mono">{Math.abs(position.size).toFixed(4)} {market.base}</td>
                               <td className="py-2 pr-3 text-right font-mono">{fmtUsd(position.entryPrice, market.decimals)}</td>
-                              <td className="py-2 pr-3 text-right font-mono">{fmtUsd(price, market.decimals)}</td>
-                              <td className={`py-2 pr-3 text-right font-mono ${pnl >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>${pnl.toFixed(2)}</td>
+                              <td className="py-2 pr-3 text-right font-mono">{priceLoaded ? fmtUsd(price, market.decimals) : "loading"}</td>
+                              <td className={`py-2 pr-3 text-right font-mono ${!priceLoaded ? "text-zinc-500" : pnl >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>{priceLoaded ? `$${pnl.toFixed(2)}` : "loading"}</td>
                               <td className="py-2 pr-3 text-right font-mono">{fmtUsd(liq, market.decimals)}</td>
                               <td className="py-2 pr-3 text-right font-mono">${posMargin.toFixed(2)}</td>
                               <td className="py-2 pr-3 text-right font-mono">{curTpSl?.tp ? fmtUsd(curTpSl.tp, market.decimals) : "none"}</td>
@@ -1595,6 +1765,11 @@ function Terminal() {
                                     <Share2 className="h-3.5 w-3.5" />
                                     {sharingPosId === `onchain-${market.base}` ? "Preparing card..." : "Share PnL"}
                                   </TapButton>
+                                  {isLiquidatable && (
+                                    <TapButton onClick={liquidateTrade} disabled={!!busy} title="This position is below the 5 percent maintenance margin. Anyone can liquidate it, the remaining collateral goes to the market vault, and there is no liquidator reward in v1." className="rounded-md border border-amber-400/60 bg-amber-400/10 px-3 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-400/20 disabled:opacity-50">
+                                      {busy === `Liquidate ${market.base} position` ? "Liquidating..." : "Liquidate"}
+                                    </TapButton>
+                                  )}
                                   <TapButton onClick={closeTrade} disabled={!!busy} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90 disabled:opacity-50">
                                     {busy === `Close ${market.base} position` ? "Closing..." : "Close, Falcon signed"}
                                   </TapButton>
@@ -1604,6 +1779,10 @@ function Terminal() {
                           </tbody>
                         </table>
                       </div>
+                      <p className="mt-2 text-[11px] text-zinc-500">Closes settle at the onchain mark price. Entries fill at the vAMM price, so the two can differ by the price impact paid on open.</p>
+                      {isLiquidatable && (
+                        <p className="mt-1 text-[11px] text-amber-300">Below maintenance margin, equity {equityRatioBps.toFixed(0)} bps of notional, under 500 bps. Anyone can liquidate this position, the remaining collateral goes to the market vault. No liquidator reward in v1.</p>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1617,7 +1796,7 @@ function Terminal() {
                         <ul className="space-y-2 text-sm">
                           {demo.orders.map((o) => (
                             <li key={o.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white/5 p-2">
-                              <span><span className="font-bold text-[#AB9FF2]">DEMO</span> {o.side === "long" ? "Buy Long" : "Sell Short"} {o.size.toFixed(4)} {MARKETS[o.marketId].base} {o.leverage}x at {fmtUsd(o.limitPrice, MARKETS[o.marketId].decimals)}, mark now {fmtUsd(prices[MARKETS[o.marketId].base], MARKETS[o.marketId].decimals)}</span>
+                              <span><span className="font-bold text-[#AB9FF2]">DEMO</span> {o.side === "long" ? "Buy Long" : "Sell Short"} {o.size.toFixed(4)} {MARKETS[o.marketId].base} {o.leverage}x at {fmtUsd(o.limitPrice, MARKETS[o.marketId].decimals)}, mark now {fmtMarkNow(prices, MARKETS[o.marketId].base)}</span>
                               <TapButton onClick={() => { setDemo((prev) => prev ? { ...prev, orders: prev.orders.filter((x) => x.id !== o.id) } : prev); setNotice("DEMO limit order cancelled. No onchain transaction."); }} className="rounded-md border border-[#1c2330] bg-white/5 px-3 py-1.5 text-xs font-semibold">Cancel</TapButton>
                             </li>
                           ))}
@@ -1675,10 +1854,10 @@ function Terminal() {
                         <><span className="font-bold text-[#AB9FF2]">Falcon-512 registered.</span> Your Falcon-512 keypair was created in this browser and registered onchain, so your orders are signed with Falcon-512 as well as Ed25519.</>
                       )
                     ) : (
-                      <><span className="font-bold text-zinc-100">Falcon-512 not registered.</span> No Falcon-512 keypair has been created in this browser and registered yet. Create one below to sign orders with Falcon-512 as well as Ed25519. {mode === "demo" ? "In Demo Trading, creating one records it locally as DEMO registered, so you can test the drill end to end now. Switch to Onchain above to register onchain." : programDeployed === false ? "Onchain registration needs the program deployed on devnet, which is still pending, so registration cannot complete onchain until the deploy lands." : "Registration writes your 897 byte Falcon-512 pubkey onchain for about 0.003 SOL and needs a wallet signature."}</>
+                      <><span className="font-bold text-zinc-100">Falcon-512 not registered.</span> No Falcon-512 keypair has been created in this browser and registered yet. Create one below to sign orders with Falcon-512 as well as Ed25519. {mode === "demo" ? "In Demo Trading, creating one records it locally as DEMO registered, so you can test the drill end to end now. Switch to Onchain above to register onchain." : programDeployed === false ? "Onchain registration needs the program reachable on devnet. It could not be reached, so registration cannot complete onchain right now." : "Registration writes your 897 byte Falcon-512 pubkey onchain for about 0.003 SOL and needs a wallet signature."}</>
                     )}
                     {!wallet.publicKey && <span className="mt-1 block">Connect a devnet wallet first.</span>}
-                    {wallet.publicKey && mode === "onchain" && programDeployed === false && !registered && <span className="mt-1 block text-amber-300">The onchain program is not deployed on devnet yet, so the register button below cannot complete onchain. Creating the keypair in this browser still works. Switch to Demo Trading above to test registration and the drill as labelled simulations.</span>}
+                    {wallet.publicKey && mode === "onchain" && programDeployed === false && !registered && <span className="mt-1 block text-amber-300">The onchain program could not be reached on devnet, so the register button below cannot complete onchain. Creating the keypair in this browser still works. Switch to Demo Trading above to test registration and the drill as labelled simulations.</span>}
                   </div>
                   <div className="mt-3 flex flex-wrap items-center gap-2">
                     <GlowButton onClick={registerFalcon} disabled={!!busy}
@@ -1702,6 +1881,7 @@ function Terminal() {
                       Sign a test intent offchain
                     </TapButton>
                   </div>
+                  <p className="mt-2 max-w-3xl text-[11px] text-zinc-500">Registering again replaces your stored Falcon-512 pubkey. That is how you rotate keys: the offchain verifier checks new intents against the currently registered pubkey.</p>
                   <AnimatePresence>
                     {hints.register && (
                       <motion.p key="register-hint" data-hint="register" initial={{ opacity: 0, y: -6, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -4 }} transition={{ type: "spring", stiffness: 500, damping: 30 }} className="mt-2 max-w-3xl text-xs text-amber-300">{hints.register}</motion.p>
@@ -1828,7 +2008,7 @@ function Terminal() {
                 <div className="flex justify-between"><span className="text-zinc-500">Short open</span><span className="font-mono" title={marketState ? "Reads from the onchain market account, live." : "Connect a wallet to read the onchain market account."}>{marketState ? `${marketState.totalShort.toFixed(4)} ${market.base}` : "-"}</span></div>
               </div>
               <GlowButton onClick={openTrade} disabled={!!busy}
-                blockedReason={!wallet.publicKey ? "Connect a devnet wallet first to trade." : mode === "onchain" && programDeployed === false ? "Program not deployed yet, this opens when the deploy lands. Switch to Demo Trading above to trade now." : null}
+                blockedReason={!wallet.publicKey ? "Connect a devnet wallet first to trade." : mode === "onchain" && programDeployed === false ? "The onchain program could not be reached, trading cannot complete onchain right now. Switch to Demo Trading above to trade now." : null}
                 onBlocked={(r) => showHint("placeOrder", r)}
                 className={`mt-3 w-full rounded-md py-3 text-sm font-bold disabled:opacity-50 ${side === "long" ? "bg-[#AB9FF2] text-black" : "bg-[#f6465d] text-white"}`}>
                 {busy ? (mode === "demo" ? "Placing demo order..." : "Confirming onchain...") : wallet.publicKey ? mode === "demo" ? reduceOnly ? "Close DEMO position, Reduce Only" : `Place Order (Demo), ${side === "long" ? "Buy Long" : "Sell Short"}` : reduceOnly ? "Close position, Reduce Only, Falcon signed" : `Place Order, ${side === "long" ? "Buy Long" : "Sell Short"}, Falcon signed` : "Connect wallet to trade"}
@@ -1840,7 +2020,7 @@ function Terminal() {
               </AnimatePresence>
               <p className="mt-1.5 text-[11px] text-zinc-600">{mode === "demo" ? "Demo Trading: fills at the live mark price, no onchain transaction, no Falcon signature needed." : "Every order is signed twice, Ed25519 for the transaction and Falcon-512 for the order intent."}</p>
               {mode === "demo" && <p className="mt-1.5 rounded-md border border-[#AB9FF2]/40 bg-[#AB9FF2]/10 px-2 py-1.5 text-[11px] text-[#d6ccff]">Demo Trading is on. Deposit SOL into demo margin, then trade. Positions, orders, and PnL are local bookkeeping, they settle in demo margin, not onchain.</p>}
-              {mode === "onchain" && programDeployed === false && <p className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">Onchain trading is paused until the program deploys on devnet. The order panel, chart, leverage, and Falcon signing all work now, and placing an order will say so instead of failing silently.</p>}
+              {mode === "onchain" && programDeployed === false && <p className="mt-1.5 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-1.5 text-[11px] text-amber-200">Onchain trading is paused because the program could not be reached on devnet. The order panel, chart, leverage, and Falcon signing all work now, and placing an order will say so instead of failing silently.</p>}
             </section>
 
             <section className="border-b border-[#1c2330] p-3">
@@ -1852,6 +2032,7 @@ function Terminal() {
               <>
               <h2 className="mb-2 flex items-center gap-1.5 text-xs font-bold"><BookOpen className="h-3.5 w-3.5 text-[#AB9FF2]" /> Order book, indicative vAMM depth</h2>
               <p className="mb-2 text-[11px] text-zinc-600">Not a real order book. Prices step 0.1 percent from the mark, sizes are indicative vAMM depth around the mark.</p>
+              {priceLoaded ? (
               <div className="font-mono text-[11px] tabular-nums">
                 <div className="flex justify-between px-1 text-zinc-600"><span className="flex-1">Price, USD</span><span className="w-20 text-right">Size, {market.base}</span><span className="w-24 text-right">Total, USD</span></div>
                 {asks.map((r, i) => (
@@ -1864,7 +2045,7 @@ function Terminal() {
                 ))}
                 <div className="flex items-center justify-between border-y border-[#1c2330] px-1 py-1">
                   <span className="text-zinc-500">Mark</span>
-                  <PriceTick price={price} decimals={market.decimals} />
+                  <PriceTick price={rawPrice} decimals={market.decimals} />
                   <span className="text-zinc-500">Spread 0.2%</span>
                 </div>
                 {bids.map((r, i) => (
@@ -1876,6 +2057,9 @@ function Terminal() {
                   </div>
                 ))}
               </div>
+              ) : (
+                <p className="text-xs text-zinc-500">Loading live prices...</p>
+              )}
               </>
               )}
               {bookTab === "trades" && (
@@ -1913,7 +2097,7 @@ function Terminal() {
               )}
               {mode === "onchain" && programDeployed === false && (
                 <div className="mb-2 rounded-md border border-amber-400/40 bg-amber-400/10 px-2 py-2 text-[11px] leading-snug text-amber-200">
-                  Program status: not deployed on devnet yet. Deposit and withdraw open when the deploy lands. Deploy wallet balance: {deployBalance !== null ? `${deployBalance.toFixed(2)} SOL` : "loading..."}
+                  Program status: could not be reached on devnet. Deposit and withdraw cannot complete onchain right now. Deploy wallet balance: {deployBalance !== null ? `${deployBalance.toFixed(2)} SOL` : "loading..."}
                 </div>
               )}
               {mode === "onchain" && programDeployed === true && (
@@ -1930,18 +2114,21 @@ function Terminal() {
               <div className="mb-2 flex gap-2">
                 <input type="number" value={depositInput} onChange={(e) => setDepositInput(e.target.value)} className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 min-h-[44px] font-mono text-sm outline-none focus:border-[#AB9FF2]" />
                 <GlowButton onClick={deposit} disabled={!!busy}
-                  blockedReason={!wallet.publicKey ? "Connect a devnet wallet first, then deposit and withdraw unlock." : mode === "onchain" && programDeployed === false ? "Program not deployed yet. Deposit opens when the deploy lands." : null}
+                  blockedReason={!wallet.publicKey ? "Connect a devnet wallet first, then deposit and withdraw unlock." : mode === "onchain" && programDeployed === false ? "The onchain program could not be reached. Deposit cannot complete onchain right now." : null}
                   onBlocked={(r) => setMarginError(r)}
-                  className="shrink-0 min-h-[44px] rounded-md bg-[#AB9FF2] px-4 text-sm font-bold text-black disabled:opacity-50">{busy ? "Pending..." : mode === "demo" ? "Deposit (Demo)" : programDeployed === false ? "Deposit, not deployed" : "Deposit"}</GlowButton>
+                  className="shrink-0 min-h-[44px] rounded-md bg-[#AB9FF2] px-4 text-sm font-bold text-black disabled:opacity-50">{busy ? "Pending..." : mode === "demo" ? "Deposit (Demo)" : programDeployed === false ? "Deposit, unreachable" : "Deposit"}</GlowButton>
               </div>
               <label className="text-[11px] text-zinc-500">Withdraw SOL{mode === "demo" ? " (Demo)" : ", needs Falcon signature"}</label>
               <div className="flex gap-2">
                 <input type="number" value={withdrawInput} onChange={(e) => setWithdrawInput(e.target.value)} className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 min-h-[44px] font-mono text-sm outline-none focus:border-[#AB9FF2]" />
                 <GlowButton onClick={withdraw} disabled={!!busy}
-                  blockedReason={!wallet.publicKey ? "Connect a devnet wallet first, then deposit and withdraw unlock." : mode === "onchain" && programDeployed === false ? "Program not deployed yet. Withdraw opens when the deploy lands." : null}
+                  blockedReason={!wallet.publicKey ? "Connect a devnet wallet first, then deposit and withdraw unlock." : mode === "onchain" && programDeployed === false ? "The onchain program could not be reached. Withdraw cannot complete onchain right now." : null}
                   onBlocked={(r) => setMarginError(r)}
-                  className="shrink-0 min-h-[44px] rounded-md border border-[#1c2330] bg-white/5 px-4 text-sm font-semibold disabled:opacity-50">{busy ? "Pending..." : mode === "demo" ? "Withdraw (Demo)" : programDeployed === false ? "Withdraw, not deployed" : "Withdraw"}</GlowButton>
+                  className="shrink-0 min-h-[44px] rounded-md border border-[#1c2330] bg-white/5 px-4 text-sm font-semibold disabled:opacity-50">{busy ? "Pending..." : mode === "demo" ? "Withdraw (Demo)" : programDeployed === false ? "Withdraw, unreachable" : "Withdraw"}</GlowButton>
               </div>
+              {mode === "onchain" && (
+                <p className="mt-2 text-[11px] text-zinc-600">Withdrawing the full collateral leaves 0.0008652 SOL rent in the position account, so the account stays open for your next trade. There is no close-account instruction in v1.</p>
+              )}
               {!wallet.publicKey && (
                 <p className="mt-2 text-[11px] text-zinc-500">Connect a devnet wallet first, then deposit and withdraw unlock.</p>
               )}

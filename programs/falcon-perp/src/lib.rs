@@ -242,11 +242,22 @@ pub mod falcon_perp {
         let vamm = vamm_price(market)?;
         // update_mark stays permissionless so the frontend can post the live
         // price from any user wallet before every open and close, but a new
-        // mark more than 10 percent away from the current vAMM price is
-        // rejected, so a caller cannot post an extreme mark and
-        // grief-liquidate positions. The mark can track the market but
-        // cannot jump. Mainnet needs a verified oracle instead of this bound.
-        require!(mark_in_range(vamm, price), FalconError::MarkOutOfRange);
+        // mark must satisfy two bounds. First, within 10 percent of the last
+        // mark, so the mark can walk to the live price in steps but never
+        // jump to an extreme value in one update. Second, within 25 percent
+        // of the vAMM price, so the mark cannot be walked far away from the
+        // real market. The old single bound, within 10 percent of the vAMM
+        // price, deadlocked the DEX: the frontend posts the mark before
+        // every open and close, and a rejection blocked the trade, while
+        // the vAMM price only moves on trades, so a live move over 10
+        // percent with no trades in between could never be posted at all.
+        // A stored mark of 0 means no mark has been posted yet, so only the
+        // vAMM anchor applies there. Mainnet still needs a verified oracle
+        // instead of this bound.
+        require!(
+            mark_in_range(vamm, market.mark_price, price),
+            FalconError::MarkOutOfRange
+        );
         let diff_bps = (price as i128 - vamm as i128) * 10_000i128 / vamm as i128;
         let capped = diff_bps.clamp(-100, 100) as i64;
         market.funding_rate_bps = capped;
@@ -364,11 +375,25 @@ fn margin_ratio_bps(
     equity_usd * 10_000i128 / notional
 }
 
-// True when a posted mark is within 10 percent of the vAMM price.
-fn mark_in_range(vamm: i64, price: i64) -> bool {
-    let lower = vamm as i128 * 90 / 100;
-    let upper = vamm as i128 * 110 / 100;
-    price as i128 >= lower && price as i128 <= upper
+// True when a posted mark satisfies both bounds: within 10 percent of the
+// last mark (per-update move limit) and within 25 percent of the vAMM price
+// (outer anchor). A stored mark of 0 means no mark has been posted yet, so
+// only the vAMM anchor applies.
+fn mark_in_range(vamm: i64, last_mark: i64, price: i64) -> bool {
+    let p = price as i128;
+    let lower_vamm = vamm as i128 * 75 / 100;
+    let upper_vamm = vamm as i128 * 125 / 100;
+    if p < lower_vamm || p > upper_vamm {
+        return false;
+    }
+    if last_mark > 0 {
+        let lower = last_mark as i128 * 90 / 100;
+        let upper = last_mark as i128 * 110 / 100;
+        if p < lower || p > upper {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Accounts)]
@@ -577,7 +602,7 @@ pub enum FalconError {
     MathOverflow,
     #[msg("Vault does not hold enough lamports to pay this profit")]
     VaultInsufficientFunds,
-    #[msg("Mark is more than 10 percent away from the vAMM price")]
+    #[msg("Mark is outside the allowed range, 10 percent per update and 25 percent from the vAMM price")]
     MarkOutOfRange,
 }
 
@@ -670,11 +695,55 @@ mod tests {
     }
 
     #[test]
-    fn mark_bound_is_10_percent_either_way() {
+    fn mark_step_bound_is_10_percent_either_way() {
         let vamm = 60_730_000i64;
-        assert!(mark_in_range(vamm, 66_803_000));
-        assert!(mark_in_range(vamm, 54_657_000));
-        assert!(!mark_in_range(vamm, 67_500_000));
-        assert!(!mark_in_range(vamm, 54_000_000));
+        let last = 60_730_000i64;
+        assert!(mark_in_range(vamm, last, 66_803_000));
+        assert!(mark_in_range(vamm, last, 54_657_000));
+        assert!(!mark_in_range(vamm, last, 67_500_000));
+        assert!(!mark_in_range(vamm, last, 54_000_000));
+    }
+
+    #[test]
+    fn mark_15_percent_jump_in_one_update_is_rejected() {
+        // +15% from the last mark in a single update, still within 25%
+        // of the vAMM price, so only the per-update bound rejects it.
+        let vamm = 60_730_000i64;
+        let last = 60_730_000i64;
+        assert!(!mark_in_range(vamm, last, 69_839_500));
+    }
+
+    #[test]
+    fn mark_15_percent_walked_in_two_steps_is_accepted() {
+        // The same +15% reached as +9% then +6% relative to the running
+        // mark. Each step is inside both bounds.
+        let vamm = 60_730_000i64;
+        assert!(mark_in_range(vamm, 60_730_000, 66_195_700));
+        assert!(mark_in_range(vamm, 66_195_700, 70_167_442));
+    }
+
+    #[test]
+    fn mark_beyond_25_percent_of_vamm_is_rejected_even_in_small_steps() {
+        // Last mark already far from the vAMM price; a small step that
+        // would take it past the 25% anchor is rejected even though the
+        // step itself is only +1.3% of the last mark.
+        let vamm = 60_730_000i64;
+        let last = 75_000_000i64;
+        assert!(!mark_in_range(vamm, last, 76_000_000));
+    }
+
+    #[test]
+    fn mark_9_percent_step_is_accepted() {
+        let vamm = 60_730_000i64;
+        assert!(mark_in_range(vamm, 60_730_000, 66_195_700));
+    }
+
+    #[test]
+    fn mark_first_post_uses_vamm_anchor_only() {
+        // No last mark yet (0): a price within 25% of the vAMM price is
+        // accepted, and one beyond it is rejected.
+        let vamm = 60_730_000i64;
+        assert!(mark_in_range(vamm, 0, 60_730_000));
+        assert!(!mark_in_range(vamm, 0, 80_000_000));
     }
 }
