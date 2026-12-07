@@ -7,6 +7,7 @@ import { AnchorProvider, BN, Program } from "@coral-xyz/anchor";
 import { AnimatePresence, motion } from "framer-motion";
 import { Activity, ArrowDownRight, ArrowUpRight, Wallet, Zap, BookOpen, History, ListOrdered } from "lucide-react";
 import { FalconMark } from "./FalconMark";
+import { LiveChart, TIMEFRAMES, type Timeframe, type HistPoint } from "./LiveChart";
 import "@solana/wallet-adapter-react-ui/styles.css";
 import {
   MARKETS, PROGRAM_ID, DEVNET_RPC, createFalconIdentity, loadFalconIdentity,
@@ -44,6 +45,7 @@ function usePrices() {
   const [prices, setPrices] = useState<Record<string, number>>({ SOL: 60.73, BTC: 46034, ETH: 1430.72 });
   const [change24h, setChange24h] = useState<Record<string, number | null>>({ SOL: null, BTC: null, ETH: null });
   const [history, setHistory] = useState<Record<string, number[]>>({ SOL: [], BTC: [], ETH: [] });
+  const [historyPts, setHistoryPts] = useState<Record<string, HistPoint[]>>({ SOL: [], BTC: [], ETH: [] });
   const [volume24h, setVolume24h] = useState<Record<string, number | null>>({ SOL: null, BTC: null, ETH: null });
   const [historyStatus, setHistoryStatus] = useState<Record<string, HistoryStatus>>({ SOL: "loading", BTC: "loading", ETH: "loading" });
   const [source, setSource] = useState("CoinGecko, Pyth Hermes needs an API key since Aug 2026");
@@ -58,11 +60,14 @@ function usePrices() {
         const pts: [number, number][] = data.prices || [];
         if (pts.length < 2) throw new Error("CoinGecko returned too few points");
         const step = Math.max(1, Math.floor(pts.length / 96));
-        const sampled = pts.filter((_, i) => i % step === 0).map((p) => p[1]);
+        const sampledIdx = pts.map((_, i) => i).filter((i) => i % step === 0);
+        const sampled = sampledIdx.map((i) => pts[i][1]);
         const vols: [number, number][] = data.total_volumes || [];
+        const sampledPts: HistPoint[] = sampledIdx.map((i) => ({ t: pts[i][0], p: pts[i][1], v: vols[i] ? vols[i][1] : 0 }));
         const volSum = vols.length > 0 ? vols.reduce((s, v) => s + v[1], 0) / Math.max(1, vols.length) : null;
         if (!aliveRef.current) return;
         setHistory((h) => ({ ...h, [base]: sampled }));
+        setHistoryPts((h) => ({ ...h, [base]: sampledPts }));
         if (volSum !== null) setVolume24h((v) => ({ ...v, [base]: volSum }));
         setHistoryStatus((s) => ({ ...s, [base]: "live" }));
       } catch {
@@ -97,6 +102,16 @@ function usePrices() {
           }
           return out;
         });
+        setHistoryPts((h) => {
+          const out: Record<string, HistPoint[]> = {};
+          for (const k of Object.keys(next) as ("SOL" | "BTC" | "ETH")[]) {
+            const prev = h[k] || [];
+            const last = prev[prev.length - 1];
+            const lastV = last ? last.v : 0;
+            out[k] = last && last.p === next[k] ? prev : [...prev, { t: Date.now(), p: next[k], v: lastV }].slice(-96);
+          }
+          return out;
+        });
         setSource("CoinGecko live, Pyth feed IDs recorded onchain");
       } catch { /* keep last prices */ }
     };
@@ -104,7 +119,7 @@ function usePrices() {
     const t = setInterval(fetchPrices, 30000);
     return () => { alive = false; aliveRef.current = false; clearInterval(t); };
   }, [fetchHistory]);
-  return { prices, change24h, history, volume24h, historyStatus, source, retryHistory: fetchHistory };
+  return { prices, change24h, history, historyPts, volume24h, historyStatus, source, retryHistory: fetchHistory };
 }
 
 function PriceTick({ price, decimals, big }: { price: number; decimals: number; big?: boolean }) {
@@ -139,81 +154,10 @@ function fmtCompact(v: number) {
   return `$${v.toFixed(2)}`;
 }
 
-type Candle = { open: number; high: number; low: number; close: number };
-
-function CandleChart({ data, decimals, symbol, status, price, onRetry }: {
-  data: number[]; decimals: number; symbol: string; status: HistoryStatus; price: number; onRetry: () => void;
-}) {
-  const W = 640, H = 260, padR = 64, padB = 18, padT = 8;
-  if (data.length < 8) {
-    if (status === "loading") {
-      return (
-        <div className="flex h-[280px] flex-col items-center justify-center gap-2 rounded-md border border-[#1c2330] bg-[#0d1117]">
-          <span className="text-sm text-zinc-400">Loading 24h candles for {symbol}, CoinGecko</span>
-          <span className="text-xs text-zinc-600">Live price above is current while the chart loads.</span>
-        </div>
-      );
-    }
-    return (
-      <div className="flex h-[280px] flex-col items-center justify-center gap-2 rounded-md border border-[#1c2330] bg-[#0d1117] text-center">
-        <span className="text-sm text-zinc-300">24h chart unavailable right now.</span>
-        <span className="text-xs text-zinc-500">The live price above is current. The chart returns on the next refresh.</span>
-        <button onClick={onRetry} className="rounded-md bg-[#AB9FF2]/20 px-3 py-1 text-xs font-semibold text-[#AB9FF2]">Retry chart</button>
-      </div>
-    );
-  }
-  const bucket = Math.max(1, Math.ceil(data.length / 14));
-  const candles: Candle[] = [];
-  for (let i = 0; i < data.length; i += bucket) {
-    const slice = data.slice(i, i + bucket);
-    if (slice.length < 1) continue;
-    candles.push({ open: slice[0], high: Math.max(...slice), low: Math.min(...slice), close: slice[slice.length - 1] });
-  }
-  const all = data;
-  const min = Math.min(...all), max = Math.max(...all);
-  const range = max - min || 1;
-  const y = (v: number) => padT + (1 - (v - min) / range) * (H - padT - padB);
-  const slot = (W - padR) / candles.length;
-  const bw = Math.max(3, slot * 0.55);
-  const gridVals = [0, 0.25, 0.5, 0.75, 1].map((f) => min + f * range);
-  const lastY = y(price);
-  return (
-    <div>
-      <svg viewBox={`0 0 ${W} ${H}`} className="h-[280px] w-full" role="img" aria-label={`24h candlestick chart for ${symbol}`}>
-        {gridVals.map((v, i) => (
-          <g key={i}>
-            <line x1={0} x2={W - padR} y1={y(v)} y2={y(v)} stroke="#1c2330" strokeWidth="1" />
-            <text x={W - padR + 6} y={y(v) + 3} fill="#8a93a6" fontSize="10" fontFamily="monospace">{fmtUsd(v, decimals)}</text>
-          </g>
-        ))}
-        {candles.map((c, i) => {
-          const up = c.close >= c.open;
-          const col = up ? "#00c896" : "#f6465d";
-          const x = i * slot + (slot - bw) / 2;
-          return (
-            <g key={i}>
-              <line x1={x + bw / 2} x2={x + bw / 2} y1={y(c.high)} y2={y(c.low)} stroke={col} strokeWidth="1.5" />
-              <rect x={x} y={y(Math.max(c.open, c.close))} width={bw} height={Math.max(1, Math.abs(y(c.open) - y(c.close)))} fill={col} />
-            </g>
-          );
-        })}
-        <line x1={0} x2={W - padR} y1={lastY} y2={lastY} stroke="#e6e9ef" strokeWidth="1" strokeDasharray="4 3" opacity="0.5" />
-        <text x={W - padR + 6} y={lastY + 3} fill="#e6e9ef" fontSize="10" fontFamily="monospace">{fmtUsd(price, decimals)}</text>
-        <text x={4} y={H - 4} fill="#8a93a6" fontSize="10">24h ago</text>
-        <text x={W - padR - 30} y={H - 4} fill="#8a93a6" fontSize="10">now</text>
-      </svg>
-      <div className="flex justify-between px-1 text-[11px] text-zinc-600">
-        <span>24h candles, {symbol}, CoinGecko, {candles.length} candles</span>
-        <span>Last price line is the live mark</span>
-      </div>
-    </div>
-  );
-}
-
 function Terminal() {
   const { connection } = useConnection();
   const wallet = useWallet();
-  const { prices, change24h, history, volume24h, historyStatus, source, retryHistory } = usePrices();
+  const { prices, change24h, history, historyPts, volume24h, historyStatus, source, retryHistory } = usePrices();
   const [marketId, setMarketId] = useState(0);
   const market = MARKETS[marketId];
   const price = prices[market.base];
@@ -238,6 +182,15 @@ function Terminal() {
   const [drillResult, setDrillResult] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"positions" | "orders" | "history" | "quantum">("positions");
   const [notice, setNotice] = useState<string | null>(null);
+  const [timeframe, setTimeframe] = useState<Timeframe>("1h");
+  const [reduceOnly, setReduceOnly] = useState(false);
+  const [tpInput, setTpInput] = useState("");
+  const [slInput, setSlInput] = useState("");
+  const [tpSl, setTpSl] = useState<Record<number, { tp: number | null; sl: number | null; side: "long" | "short" }>>({});
+  const [bookTab, setBookTab] = useState<"book" | "trades">("book");
+  const [pctSize, setPctSize] = useState(0);
+  const [nowMs, setNowMs] = useState(Date.now());
+  useEffect(() => { const t = setInterval(() => setNowMs(Date.now()), 1000); return () => clearInterval(t); }, []);
 
   const program = useMemo(() => {
     if (!wallet.publicKey) return null;
@@ -327,6 +280,11 @@ function Terminal() {
   };
 
   const openTrade = async () => {
+    if (reduceOnly) {
+      if (!position || position.size === 0) { setNotice("Reduce Only is on and you have no open position to reduce. Turn Reduce Only off to open a new trade."); return; }
+      await closeTrade();
+      return;
+    }
     const id = await ensureIdentity();
     if (!id || !registered) { setNotice("Create and register your Falcon-512 identity first."); return; }
     if (orderType === "limit") {
@@ -342,6 +300,9 @@ function Terminal() {
     setLastIntent(intent);
     setVerifyResult(intent.valid ? "Falcon-512 signature valid" : "Falcon-512 signature INVALID");
     if (!intent.valid) return;
+    const tp = parseFloat(tpInput);
+    const sl = parseFloat(slInput);
+    setTpSl((t) => ({ ...t, [marketId]: { tp: Number.isFinite(tp) && tp > 0 ? tp : null, sl: Number.isFinite(sl) && sl > 0 ? sl : null, side } }));
     await withProgram(`Open ${side} ${size} ${market.base} ${lev}x`, async (prog) => {
       await syncMark(prog);
       return await (prog.methods as never as Record<string, (...a: any[]) => { accounts: (a: any) => { rpc: () => Promise<string> } }>).openPosition(
@@ -356,6 +317,7 @@ function Terminal() {
   const closeTrade = async () => {
     const id = identity;
     if (!id || !registered) { setNotice("Register your Falcon-512 identity first."); return; }
+    setTpSl((t) => { const n = { ...t }; delete n[marketId]; return n; });
     const payload = `falcon-perp|market:${marketId}|close|nonce:${Date.now()}`;
     const intent = await signIntent(id, payload);
     setLastIntent(intent);
@@ -424,6 +386,20 @@ function Terminal() {
   const histHigh = hist.length > 0 ? Math.max(...hist) : null;
   const vol24 = volume24h[market.base];
   const oiNotional = marketState ? (marketState.totalLong + marketState.totalShort) * price : 0;
+  const posSide = position && position.size !== 0 ? (position.size > 0 ? "long" : "short") : null;
+  const posMargin = position && position.size !== 0 ? (Math.abs(position.size) * position.entryPrice) / lev : 0;
+  const curTpSl = tpSl[marketId];
+  const availMarginUsd = (position?.collateral || 0) * prices.SOL;
+  const secsToFunding = 3600 - Math.floor((nowMs / 1000) % 3600);
+  const fundingCountdown = `${String(Math.floor(secsToFunding / 60)).padStart(2, "0")}:${String(secsToFunding % 60).padStart(2, "0")}`;
+
+  const onPctSize = (pct: number) => {
+    setPctSize(pct);
+    if (availMarginUsd <= 0) return;
+    const usd = (pct / 100) * availMarginUsd * lev;
+    setUsdInput(usd.toFixed(2));
+    setSizeInput(price > 0 ? (usd / price).toFixed(4) : "");
+  };
 
   const onSizeBase = (v: string) => {
     setSizeInput(v);
@@ -518,17 +494,27 @@ function Terminal() {
                     <span className="text-[11px] text-zinc-500">Perp, isolated, up to 10x</span>
                   </div>
                   <PriceTick price={price} decimals={market.decimals} big />
+                  <span className="text-xs text-zinc-500">Index <span className="font-mono text-zinc-300">{fmtUsd(price, market.decimals)}</span> <span className="text-zinc-600">CoinGecko</span></span>
                   <span className={`font-mono text-sm font-semibold ${changePct === null ? "text-zinc-400" : changePct >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>
                     {changePct === null ? "24h n/a" : `${changePct >= 0 ? "+" : ""}${changePct.toFixed(2)}%`}
                   </span>
                   <span className="text-xs text-zinc-500">24h high <span className="font-mono text-zinc-300">{histHigh !== null ? fmtUsd(histHigh, market.decimals) : "loading"}</span></span>
                   <span className="text-xs text-zinc-500">24h low <span className="font-mono text-zinc-300">{histLow !== null ? fmtUsd(histLow, market.decimals) : "loading"}</span></span>
                   <span className="text-xs text-zinc-500">24h volume <span className="font-mono text-zinc-300">{vol24 !== null ? fmtCompact(vol24) : "loading"}</span></span>
-                  <span className="text-xs text-zinc-500">Funding <span className={`font-mono ${funding >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>{funding} bps/h, cap 100</span></span>
+                  <span className="text-xs text-zinc-500">Funding <span className={`font-mono ${funding >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>{funding} bps/h, cap 100</span> <span className="font-mono text-zinc-400">next in {fundingCountdown}</span></span>
                   <span className="text-xs text-zinc-500">Open interest <span className="font-mono text-zinc-300">{marketState ? fmtCompact(oiNotional) : "not initialized"}</span></span>
                 </div>
-                <div className="px-3 py-2">
-                  <CandleChart data={hist} decimals={market.decimals} symbol={market.base} status={historyStatus[market.base]} price={price} onRetry={retryHistory} />
+                <div className="px-3 pt-2">
+                  <div className="mb-2 flex items-center gap-1">
+                    {TIMEFRAMES.map((t) => (
+                      <button key={t.id} onClick={() => setTimeframe(t.id)}
+                        className={`rounded-md px-2.5 py-1 font-mono text-xs font-bold ${timeframe === t.id ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:bg-white/5 hover:text-zinc-300"}`}>
+                        {t.label}
+                      </button>
+                    ))}
+                    <span className="ml-2 text-[11px] text-zinc-600">TradingView style chart, drag to pan, scroll to zoom, hover for OHLC</span>
+                  </div>
+                  <LiveChart symbol={market.base} decimals={market.decimals} livePrice={price} timeframe={timeframe} historyPts={historyPts[market.base] || []} status={historyStatus[market.base]} onRetry={retryHistory} />
                   <p className="mt-1 text-[11px] text-zinc-600">Mark price, {source}. Pyth feed {shortHex(market.feedId, 12)}. Onchain mark {marketState ? fmtUsd(marketState.markPrice, market.decimals) : "not initialized yet, connect a wallet and sync the market to read it onchain"}.</p>
                 </div>
               </motion.div>
@@ -568,6 +554,36 @@ function Terminal() {
                 </div>
               </div>
               <div className="mt-3">
+                <div className="mb-1 flex justify-between text-[11px] text-zinc-500">
+                  <span>Size, % of available margin</span>
+                  <span className="font-mono text-zinc-300">{pctSize}% of {fmtCompact(availMarginUsd)} {lev}x</span>
+                </div>
+                <input type="range" min={0} max={100} value={pctSize} disabled={availMarginUsd <= 0}
+                  onChange={(e) => onPctSize(parseInt(e.target.value))} className="w-full accent-[#AB9FF2] disabled:opacity-40" />
+                <p className="text-[11px] text-zinc-600">{availMarginUsd > 0 ? "Sized from your deposited collateral in SOL, valued at the SOL mark price, times leverage." : "Deposit collateral first to size by percentage."}</p>
+              </div>
+              <div className="mt-3 flex items-center justify-between">
+                <span className="rounded border border-[#1c2330] bg-white/5 px-2 py-0.5 text-[11px] font-bold text-zinc-300">Isolated margin</span>
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300">
+                  <input type="checkbox" checked={reduceOnly} onChange={(e) => setReduceOnly(e.target.checked)} className="h-4 w-4 accent-[#AB9FF2]" />
+                  Reduce Only
+                </label>
+              </div>
+              {reduceOnly && <p className="mt-1 text-[11px] text-zinc-600">Reduce Only is on. Placing an order closes your open position instead of opening a new one.</p>}
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-[11px] text-zinc-500">Take Profit, USD</label>
+                  <input type="number" value={tpInput} onChange={(e) => setTpInput(e.target.value)} placeholder="Optional"
+                    className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 font-mono text-sm outline-none focus:border-[#AB9FF2]" />
+                </div>
+                <div>
+                  <label className="text-[11px] text-zinc-500">Stop Loss, USD</label>
+                  <input type="number" value={slInput} onChange={(e) => setSlInput(e.target.value)} placeholder="Optional"
+                    className="w-full rounded-md border border-[#1c2330] bg-[#0d1117] px-3 py-2 font-mono text-sm outline-none focus:border-[#AB9FF2]" />
+                </div>
+              </div>
+              <p className="mt-1 text-[11px] text-zinc-600">Take Profit and Stop Loss are stored with your position and shown in Positions. They do not trigger onchain in this build, the program has no resting orders, so close the position yourself when the level hits.</p>
+              <div className="mt-3">
                 <div className="mb-1 flex justify-between text-[11px] text-zinc-500"><span>Leverage</span><span className="font-mono text-zinc-300">{lev}x, max 10x</span></div>
                 <input type="range" min={1} max={10} value={lev} onChange={(e) => setLev(parseInt(e.target.value))} className="w-full accent-[#AB9FF2]" />
                 <div className="flex gap-1">
@@ -586,12 +602,18 @@ function Terminal() {
               </div>
               <motion.button whileTap={{ scale: 0.98 }} onClick={openTrade} disabled={!!busy || !wallet.publicKey}
                 className={`mt-3 w-full rounded-md py-3 text-sm font-bold disabled:opacity-50 ${side === "long" ? "bg-[#AB9FF2] text-black" : "bg-[#f6465d] text-white"}`}>
-                {busy ? "Confirming onchain..." : wallet.publicKey ? `Place Order, ${side === "long" ? "Buy Long" : "Sell Short"}, Falcon signed` : "Connect wallet to trade"}
+                {busy ? "Confirming onchain..." : wallet.publicKey ? reduceOnly ? "Close position, Reduce Only, Falcon signed" : `Place Order, ${side === "long" ? "Buy Long" : "Sell Short"}, Falcon signed` : "Connect wallet to trade"}
               </motion.button>
               <p className="mt-1.5 text-[11px] text-zinc-600">Every order is signed twice, Ed25519 for the transaction and Falcon-512 for the order intent.</p>
             </section>
 
             <section className="border-b border-[#1c2330] p-3">
+              <div className="mb-2 flex gap-1">
+                <button onClick={() => setBookTab("book")} className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${bookTab === "book" ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:text-zinc-300"}`}><BookOpen className="h-3.5 w-3.5" /> Order Book</button>
+                <button onClick={() => setBookTab("trades")} className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${bookTab === "trades" ? "bg-[#AB9FF2]/20 text-[#AB9FF2]" : "text-zinc-500 hover:text-zinc-300"}`}><History className="h-3.5 w-3.5" /> Recent Trades</button>
+              </div>
+              {bookTab === "book" && (
+              <>
               <h2 className="mb-2 flex items-center gap-1.5 text-xs font-bold"><BookOpen className="h-3.5 w-3.5 text-[#AB9FF2]" /> Order book, indicative vAMM depth</h2>
               <p className="mb-2 text-[11px] text-zinc-600">Not a real order book. Prices step 0.1 percent from the mark, sizes are indicative vAMM depth around the mark.</p>
               <div className="font-mono text-[11px]">
@@ -618,7 +640,11 @@ function Terminal() {
                   </div>
                 ))}
               </div>
-              <h3 className="mb-1 mt-3 text-xs font-bold text-zinc-400">Recent trades, this session</h3>
+              </>
+              )}
+              {bookTab === "trades" && (
+              <>
+              <h3 className="mb-1 text-xs font-bold text-zinc-400">Recent trades, this session</h3>
               {txs.length === 0 ? (
                 <p className="text-xs text-zinc-600">No trades yet this session. Your filled orders will list here with devnet explorer links.</p>
               ) : (
@@ -630,6 +656,8 @@ function Terminal() {
                     </li>
                   ))}
                 </ul>
+              )}
+              </>
               )}
             </section>
 
@@ -677,15 +705,19 @@ function Terminal() {
                 ) : (
                   <div>
                     <div className="overflow-x-auto">
-                      <table className="w-full min-w-[640px] text-left text-sm">
+                      <table className="w-full min-w-[820px] text-left text-sm">
                         <thead>
                           <tr className="text-xs text-zinc-500">
                             <th className="py-1 pr-3 font-medium">Market</th>
+                            <th className="py-1 pr-3 font-medium">Side</th>
                             <th className="py-1 pr-3 font-medium">Size</th>
                             <th className="py-1 pr-3 font-medium">Entry price</th>
                             <th className="py-1 pr-3 font-medium">Mark price</th>
                             <th className="py-1 pr-3 font-medium">Unrealized PnL</th>
                             <th className="py-1 pr-3 font-medium">Liquidation</th>
+                            <th className="py-1 pr-3 font-medium">Margin</th>
+                            <th className="py-1 pr-3 font-medium">Take Profit</th>
+                            <th className="py-1 pr-3 font-medium">Stop Loss</th>
                             <th className="py-1 pr-3 font-medium">Collateral</th>
                             <th className="py-1 font-medium"></th>
                           </tr>
@@ -693,11 +725,15 @@ function Terminal() {
                         <tbody>
                           <tr className="border-t border-[#1c2330]">
                             <td className="py-2 pr-3 font-semibold">{market.symbol}</td>
-                            <td className="py-2 pr-3 font-mono">{position.size.toFixed(4)} {market.base}</td>
+                            <td className={`py-2 pr-3 font-mono font-bold ${posSide === "long" ? "text-[#00c896]" : "text-[#f6465d]"}`}>{posSide === "long" ? "Long" : "Short"}</td>
+                            <td className="py-2 pr-3 font-mono">{Math.abs(position.size).toFixed(4)} {market.base}</td>
                             <td className="py-2 pr-3 font-mono">{fmtUsd(position.entryPrice, market.decimals)}</td>
                             <td className="py-2 pr-3 font-mono">{fmtUsd(price, market.decimals)}</td>
                             <td className={`py-2 pr-3 font-mono ${pnl >= 0 ? "text-[#00c896]" : "text-[#f6465d]"}`}>${pnl.toFixed(2)}</td>
                             <td className="py-2 pr-3 font-mono">{fmtUsd(liq, market.decimals)}</td>
+                            <td className="py-2 pr-3 font-mono">${posMargin.toFixed(2)}</td>
+                            <td className="py-2 pr-3 font-mono">{curTpSl?.tp ? fmtUsd(curTpSl.tp, market.decimals) : "none"}</td>
+                            <td className="py-2 pr-3 font-mono">{curTpSl?.sl ? fmtUsd(curTpSl.sl, market.decimals) : "none"}</td>
                             <td className="py-2 pr-3 font-mono">{position.collateral.toFixed(4)} SOL</td>
                             <td className="py-2">
                               <button onClick={closeTrade} disabled={!!busy} className="rounded-md bg-[#f6465d] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#f6465d]/90 disabled:opacity-50">
