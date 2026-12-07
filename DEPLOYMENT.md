@@ -36,6 +36,10 @@ Repo: https://github.com/tydavid5/falcon-perp
 - Falcon-512 identity register (deploy wallet, identity PDA Ks9mcRT5DSgdG6V7fwLcoJJnTQgR5fuxgDxKmcNuzHh, pubkey hash 9df31acee2ab1219cb4e341322a8fa0f59562c67d15baeaa98d0dfc6dcb0a943): 2Lb54SXZkweEcGGcSzRWALrr9nTxaK5skFWoLgzTwvKHeVikR2Xzn6qYEHTfgijT39xeMV3xFNQPUgYoa5MpkwHi
 - Deposit 0.05 SOL to SOL-PERP position (position PDA 8t15NraZwTivScxSN5qJLSqirZqFbhyBrvN87Yx5pGMU): confirmed onchain, position collateral 0.05 SOL read back by scripts/verifier.mjs 0.
 
+## First real user trade, Dec 7 2026 11:16 WAT
+
+5 traded with his own Phantom wallet, JCEFueTXmZXYg5TdxymdTGizdVH4s6db15xCiUq6TmZX, on the live site. Falcon-512 identity registered onchain first, tx 2FLPKoeqvVpZ... (full signature not captured). First open attempt failed with AccountNotInitialized 3012 because no margin had been deposited; fixed in the UI the same morning so Place Order auto-deposits the margin shortfall first, live bundle index-RBvk7FdK.js, commit c2c7a9dc. Retry worked. Open long, tx 5k9tsxvkyNMbZrrcu4MVnCDekKjJ1PdtTwCxASSeRUd6Pg9BS7K6NMnAHemvkjgRCjnznN8ifqQwj97XeWTiLWBd, slot 530428754, no error, fee 0.00008 SOL. Program log: OpenPosition, open long size 4785500 at 62650000 on market 0. Position account BhBba9knH1jZVJKWQTQzyJmpFcoVithfJmSNttNC2x5q read back onchain: market 0 SOL-PERP, size 4.7855 SOL long, entry $62.65, collateral 1.1311 SOL, order hash and Falcon signature hash both recorded and non-zero. Explorer: https://explorer.solana.com/tx/5k9tsxvkyNMbZrrcu4MVnCDekKjJ1PdtTwCxASSeRUd6Pg9BS7K6NMnAHemvkjgRCjnznN8ifqQwj97XeWTiLWBd?cluster=devnet. Still owed: close the position onchain and confirm the trade history row records the real signature and PnL.
+
 ## Verifier
 
 Run `node scripts/verifier.mjs 0` from the repo root. It reads the market, position and identity accounts, checks the onchain Falcon pubkey hash matches the local keypair, verifies a fresh Falcon-512 signature, and runs the negative test with one byte flipped, which must return false.
